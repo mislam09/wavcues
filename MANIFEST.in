@@ -1,3 +1,4 @@
 include LICENSE README.md CHANGELOG.md CONTRIBUTING.md SECURITY.md
 recursive-include tests *.py *.md *.wav
 global-exclude __pycache__ *.py[cod]
+include build_zipapp.py

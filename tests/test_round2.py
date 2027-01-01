@@ -104,11 +104,12 @@ def test_p1_dw_sample_offset_used_and_disagreement_warns(tmp_path: Path) -> None
 
 
 def test_p1_zipapp_propagates_exit_codes(tmp_path: Path) -> None:
-    import zipapp
-
     pyz = tmp_path / "wavcues.pyz"
-    src_dir = Path(__file__).resolve().parent.parent / "src"
-    zipapp.create_archive(str(src_dir), str(pyz), main="wavcues.cli:run")
+    root = Path(__file__).resolve().parent.parent
+    subprocess.run([sys.executable, str(root / "build_zipapp.py"), str(pyz)], check=True)
+    with zipfile.ZipFile(pyz) as archive:
+        assert archive.read("LICENSE") == (root / "LICENSE").read_bytes()
+        assert not any("__pycache__" in k or "egg-info" in k for k in archive.namelist())
 
     p_missing = subprocess.run([sys.executable, str(pyz), "list", str(tmp_path / "missing.wav")], capture_output=True, encoding="utf-8")
     assert p_missing.returncode == 3

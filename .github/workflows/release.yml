@@ -22,7 +22,7 @@ jobs:
         run: |
           python -m pip install --upgrade build
           python -m build
-          python -m zipapp src -o dist/wavcues.pyz -m "wavcues.cli:run"
+          python build_zipapp.py dist/wavcues.pyz
           python dist/wavcues.pyz list tests/fixtures/marked.wav --json > /dev/null
           set +e
           python dist/wavcues.pyz list nonexistent-file.wav > /dev/null 2>&1

@@ -28,7 +28,7 @@ jobs:
       - name: Smoke test zipapp build and failing exit code
         shell: bash
         run: |
-          python -m zipapp src -o wavcues.pyz -m "wavcues.cli:run"
+          python build_zipapp.py wavcues.pyz
           python wavcues.pyz list tests/fixtures/marked.wav --json > /dev/null
           set +e
           python wavcues.pyz list nonexistent-file.wav > /dev/null 2>&1
