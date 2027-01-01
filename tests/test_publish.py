@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -114,7 +115,9 @@ def test_signal_during_exclusive_creation_leaves_nothing(tmp_path, monkeypatch):
     def open_and_interrupt(path, mode="r", *args, **kwargs):
         stream = original(path, mode, *args, **kwargs)
         if "x" in mode:
-            os.kill(os.getpid(), signal.SIGINT)
+            # Like the CLI, where the main thread is the only one. A signal to the whole
+            # process could go to a thread of the test runner that does not hold it.
+            signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
             time.sleep(0)  # a signal that is not held is raised before this returns
         return stream
 

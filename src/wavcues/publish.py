@@ -89,7 +89,11 @@ def _pump(reader: BinaryIO, writer: BinaryIO) -> None:
 
 @contextmanager
 def _signals_held() -> Iterator[Callable[[], None]]:
-    """Delay termination signals until the yielded function is called."""
+    """Delay termination signals until the yielded function is called.
+
+    This is for the CLI, which has a single thread. The mask covers only the calling
+    thread, so in a program with more threads another one could still take the signal.
+    """
     if not hasattr(signal, "pthread_sigmask"):
         yield lambda: None
         return
