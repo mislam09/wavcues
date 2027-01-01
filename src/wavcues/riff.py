@@ -68,9 +68,9 @@ def _extract_raw_cstr(raw: bytes, label: str, warnings: list[str]) -> bytes:
     if not raw:
         return b""
     if raw.endswith(b"\x00"):
-        return raw[:-1].rstrip(b"\x00")
+        return raw[:-1]
     warnings.append(f"{label} missing NUL terminator")
-    return raw.rstrip(b"\x00")
+    return raw
 
 
 def _decode_fixed_ascii(raw: bytes) -> str:
@@ -675,7 +675,9 @@ def _uint(value: int, bits: int = 32) -> int:
 
 
 def _pack_fourcc(text: str, default: bytes = b"    ") -> bytes:
-    raw = text.encode("ascii", errors="replace")[:4]
+    if not text.isascii() or len(text) > 4:
+        raise MalformedFileError(f"Invalid four-character code {text!r}")
+    raw = text.encode("ascii")
     return raw.ljust(4, b" ") if raw else default
 
 
@@ -741,16 +743,15 @@ def build_adtl_payload(
                 _uint(m.ltxt.codepage, 16),
             )
             if m.ltxt.text_raw is not None:
-                text_bytes = (m.ltxt.text_raw + b"\x00") if m.ltxt.text_raw else b""
+                text_bytes = m.ltxt.text_raw + b"\x00"
             elif m.ltxt.text:
-                cp_codec = resolve_codepage_codec(m.ltxt.codepage)
-                if cp_codec is not None:
-                    try:
-                        text_bytes = m.ltxt.text.encode(cp_codec) + b"\x00"
-                    except UnicodeEncodeError:
-                        text_bytes = m.ltxt.text.encode("utf-8") + b"\x00"
-                else:
-                    text_bytes = m.ltxt.text.encode("utf-8") + b"\x00"
+                codec = resolve_codepage_codec(m.ltxt.codepage) if m.ltxt.codepage else "utf-8"
+                if codec is None:
+                    raise MalformedFileError(f"Unsupported ltxt codepage {m.ltxt.codepage}")
+                try:
+                    text_bytes = m.ltxt.text.encode(codec) + b"\x00"
+                except UnicodeEncodeError as exc:
+                    raise MalformedFileError(f"Region text cannot be encoded as {codec}") from exc
             else:
                 text_bytes = b""
             subchunks.append(_pack_subchunk(b"ltxt", hdr + text_bytes))

@@ -53,6 +53,13 @@ def _validate_u32(value: int, field_name: str, context: str) -> int:
     return value
 
 
+def _number(value: str) -> Fraction:
+    # Bound decimal exponents before Fraction expands powers of ten.
+    if len(value) > 128 or "e" in value.lower():
+        raise ValueError("Use an ordinary decimal or fraction")
+    return Fraction(value)
+
+
 def _parse_time_value(
     raw: str,
     sample_rate: int,
@@ -71,14 +78,14 @@ def _parse_time_value(
         parts = val.split(":")
         if len(parts) == 2:
             minutes = int(parts[0])
-            seconds = Fraction(parts[1])
+            seconds = _number(parts[1])
             if minutes < 0 or seconds < 0:
                 raise MalformedFileError(f"{context}: negative timestamp ({raw!r})")
             frame = int(round((minutes * 60 + seconds) * sample_rate))
         elif len(parts) == 3:
             hours = int(parts[0])
             minutes = int(parts[1])
-            seconds = Fraction(parts[2])
+            seconds = _number(parts[2])
             if hours < 0 or minutes < 0 or seconds < 0:
                 raise MalformedFileError(f"{context}: negative timestamp ({raw!r})")
             frame = int(round((hours * 3600 + minutes * 60 + seconds) * sample_rate))
@@ -90,13 +97,13 @@ def _parse_time_value(
         if csv_times == "samples":
             return _validate_u32(int(val), "frame", context)
         if csv_times == "seconds":
-            return _validate_u32(int(round(Fraction(val) * sample_rate)), "frame", context)
+            return _validate_u32(int(round(_number(val) * sample_rate)), "frame", context)
         raise MalformedFileError(
             f"{context}: bare integer timestamp {raw!r} in REAPER CSV is ambiguous; "
             f"pass --csv-times seconds or --csv-times samples"
         )
 
-    frame = int(round(Fraction(val) * sample_rate))
+    frame = int(round(_number(val) * sample_rate))
     return _validate_u32(frame, "frame", context)
 
 
@@ -163,7 +170,7 @@ def import_audacity(text: str, sample_rate: int) -> list[Marker]:
 
 def export_reaper_csv(doc: WavDocument) -> str:
     buf = io.StringIO(newline="")
-    writer = csv.writer(buf, lineterminator="\n")
+    writer = csv.writer(buf, lineterminator="\r\n")
     writer.writerow(["#", "Name", "Start", "End", "Length", "Color"])
     for m in doc.markers:
         name = m.labl if m.labl is not None else ""
@@ -196,7 +203,10 @@ def import_reaper_csv(
                 continue
             is_region_tag = tag[0].upper() == "R"
             num_match = re.search(r"\d+", tag)
-            cue_id = int(num_match.group(0)) if num_match else fallback_id
+            try:
+                cue_id = _validate_u32(int(num_match.group(0)) if num_match else fallback_id, "id", ctx)
+            except ValueError as exc:
+                raise MalformedFileError(f"{ctx}: invalid marker ID") from exc
             fallback_id = max(fallback_id + 1, cue_id + 1)
 
             name = row.get("Name")
@@ -253,7 +263,7 @@ def import_reaper_csv(
 
 
 # ---------------------------------------------------------------------------
-# Lossless wavcues CSV format
+# Primary marker fields in wavcues CSV format
 # Preserves cue, labl, note, and ltxt fields separately.
 # ---------------------------------------------------------------------------
 
@@ -278,7 +288,7 @@ RICH_CSV_FIELDS = [
 
 def export_csv(doc: WavDocument) -> str:
     buf = io.StringIO(newline="")
-    writer = csv.DictWriter(buf, fieldnames=RICH_CSV_FIELDS, lineterminator="\n")
+    writer = csv.DictWriter(buf, fieldnames=RICH_CSV_FIELDS, lineterminator="\r\n")
     writer.writeheader()
     for m in doc.markers:
         ltxt = m.ltxt
@@ -342,10 +352,14 @@ def import_csv(text: str) -> list[Marker]:
             except ValueError as exc:
                 raise MalformedFileError(f"{ctx}: invalid integer: {exc}") from exc
 
+            if sample_offset != frame:
+                raise MalformedFileError(f"{ctx}: sample_offset must equal frame")
             raw_len = (row.get("length") or "").strip()
             purpose = row.get("purpose") or ""
             ltxt_text = row.get("ltxt_text") or ""
-            has_ltxt = bool(raw_len or purpose or ltxt_text)
+            has_ltxt = bool(raw_len or purpose or ltxt_text or any(
+                row.get(k) for k in ("country", "language", "dialect", "codepage")
+            ))
             ltxt = None
             if has_ltxt:
                 try:
@@ -554,16 +568,16 @@ def parse_fps(raw: str) -> Fraction:
             num, den = s.split("/", 1)
             fps = Fraction(int(num), int(den))
         else:
-            fps = Fraction(s)
+            fps = _number(s)
     except (ValueError, ZeroDivisionError) as exc:
         raise UsageError(f"Invalid --fps value: {raw!r}") from exc
-    if fps <= 0:
-        raise UsageError(f"--fps must be positive, got {raw!r}")
+    if fps <= 0 or fps > 1000:
+        raise UsageError(f"--fps must be positive and at most 1000, got {raw!r}")
     return fps
 
 
 def _frames_to_tc(total_frames: int, fps: Fraction, drop_frame: bool) -> str:
-    nominal = int(round(float(fps)))
+    nominal = round(fps)
     if nominal <= 0:
         nominal = 1
     if drop_frame:

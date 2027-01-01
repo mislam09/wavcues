@@ -75,24 +75,20 @@ def decode_display_bytes(
             except UnicodeDecodeError:
                 pass
 
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
     if label_encoding is not None:
         try:
-            return raw.decode(label_encoding, errors="strict")
-        except UnicodeDecodeError:
-            if warnings is not None:
-                warnings.append(
-                    f"{label} could not be decoded with --label-encoding {label_encoding}; displaying escaped bytes"
-                )
-            return raw.decode("ascii", errors="backslashreplace")
-
-    try:
-        return raw.decode("utf-8", errors="strict")
-    except UnicodeDecodeError:
-        if warnings is not None:
-            warnings.append(
-                f"{label} contains non-UTF-8 bytes; displaying escaped bytes (pass --label-encoding to decode)"
-            )
-        return raw.decode("ascii", errors="backslashreplace")
+            return raw.decode(label_encoding)
+        except UnicodeError:
+            pass
+    if warnings is not None:
+        warnings.append(
+            f"{label} contains non-UTF-8 bytes. Displaying escapes (try --label-encoding)"
+        )
+    return raw.decode("ascii", errors="backslashreplace")
 
 
 @dataclass(frozen=True)

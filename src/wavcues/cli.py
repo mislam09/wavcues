@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import codecs
 import json
 import math
 import os
@@ -54,9 +53,9 @@ def _validate_encoding(name: str | None) -> str | None:
     if name is None:
         return None
     try:
-        codecs.lookup(name)
+        b"x".decode(name, errors="ignore")
         return name
-    except LookupError as exc:
+    except (LookupError, UnicodeError, ValueError) as exc:
         raise UsageError(f"Unknown --label-encoding codec: {name!r}") from exc
 
 
@@ -280,7 +279,8 @@ def _cmd_import(args: argparse.Namespace) -> int:
     if not markers_path.exists():
         raise UsageError(f"Markers file not found: {markers_path}")
     try:
-        text = markers_path.read_text(encoding="utf-8")
+        with markers_path.open(encoding="utf-8", newline="") as stream:
+            text = stream.read()
     except UnicodeDecodeError as exc:
         raise MalformedFileError(
             f"Markers file {markers_path} is not valid UTF-8: {exc}"
@@ -514,6 +514,9 @@ def main(argv: list[str] | None = None) -> int:
     except WavCuesError as exc:
         sys.stderr.write(f"wavcues: error: {exc}\n")
         return exc.exit_code
+    except (ValueError, OverflowError, struct.error) as exc:
+        sys.stderr.write(f"wavcues: malformed input: {exc}\n")
+        return MalformedFileError.exit_code
     except PermissionError as exc:
         sys.stderr.write(f"wavcues: permission error: {exc}\n")
         return EXIT_ERROR
