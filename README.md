@@ -136,11 +136,11 @@ Common workflows:
 | `labl`, `note` or `ltxt` outside `LIST/adtl`, and marker chunks after the end of the container | Not read, with a warning |
 | Other `smpl` loops, `bext` and iXML notes, and vendor chunks such as Pro Tools `regn` | Ignored, no warning |
 
-- Chunks that hold marker data are recognized in any letter case, for example `list`, `ADTL`, `CUE ` or `BEXT`. Marker chunks are written back in the standard spelling. Other chunks keep theirs.
-- Warnings go to stderr and do not change the exit code. `list --json` also has them in `warnings`, and the counts in `other_markers` (`count` is `null` if the chunk could not be checked).
+- Chunks that hold marker data are recognized in any letter case, for example `list`, `ADTL`, `CUE ` or `BEXT`. Marker chunks are written back in the standard spelling. Other chunks keep theirs. A chunk with such a name but other content, and a playlist that is not spelled `plst`, is kept as it is, with a warning.
+- Warnings go to stderr and do not change the exit code. `list --json` also has them in `warnings`, and the counts in `other_markers` (`count` is `null` if the chunk could not be read).
 - `copy` and `export` warn about markers left behind in the source. `copy` and `import` warn when the target keeps markers elsewhere, since those may no longer match. Programs that follow EBU Tech 3306 use `r64m` instead of `cue `, so they would show the old ones.
 - A `smpl` loop is not turned into a region. Ordinary sampler loops use the same layout, and programs differ on whether the end frame is included.
-- iXML and XMP with a DOCTYPE, and chunks above 16 MiB, are not parsed. The warning then says that they could not be checked.
+- iXML and XMP with a DOCTYPE, and chunks above 16 MiB, are not parsed. Any iXML, XMP, `r64m` or ID3 chunk that cannot be read from start to end gives a warning that it may hold markers.
 
 ## Safety and exit codes
 

@@ -203,18 +203,13 @@ class ChunkSpan:
     payload_offset: int
     list_type: bytes | None = None
     pad: bytes = b""
+    is_marker_chunk: bool = False  # read as cue points or adtl, and rewritten on output
 
     @property
     def key(self) -> str:
         if self.list_type is not None:
             return f"LIST/{self.list_type.decode('ascii', errors='replace')}"
         return self.chunk_id.decode("ascii", errors="replace")
-
-    @property
-    def is_cue_or_adtl(self) -> bool:
-        return self.chunk_id.lower() == b"cue " or (
-            self.list_type is not None and self.list_type.lower() == b"adtl"
-        )
 
     def to_dict(self) -> dict[str, Any]:
         return {

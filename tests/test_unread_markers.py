@@ -268,19 +268,56 @@ def test_marker_chunks_are_read_in_any_letter_case(tmp_path: Path, change) -> No
         assert info(out)["markers"] == found["markers"]
 
 
-def test_playlist_in_another_case_still_blocks_copy(tmp_path: Path) -> None:
-    source = wav(tmp_path / "s.wav", cue((1, 100)), _chunk(b"PLST", struct.pack("<4I", 1, 1, 10, 1)))
-    done = run_cli("copy", str(source), str(source), "-o", str(tmp_path / "o.wav"))
-    assert done.returncode == 3
-    assert "Playlist" in done.stderr
+VENDOR = {
+    "file": ([_chunk(b"FILE", b"vendor data"), _chunk(b"File", b"x")], []),
+    "text": ([_chunk(i, b"vendor") for i in (b"Labl", b"NOTE", b"Ltxt")], ["'Labl'", "'NOTE'", "'Ltxt'"]),
+    "cue": ([_chunk(b"CUE ", b"vendor"), _chunk(b"Cue ", b"")], ["'CUE '", "'Cue '"]),
+    "cue-type": ([_chunk(b"CUE ", struct.pack("<3I4s3I", 1, 1, 1, b"\xff" * 4, 0, 0, 0))], ["'CUE '"]),
+    "adtl": ([adtl(b"vendor data", kind=b"ADTL")], ["'ADTL'"]),
+    "adtl-purpose": ([adtl(text(1, b"\xff" * 16, b"ltxt"), kind=b"Adtl")], ["'Adtl'"]),
+    "playlist": ([_chunk(b"PLST", struct.pack("<4I", 1, 1, 10, 1))], ["'PLST'"]),
+}
+
+
+@pytest.mark.parametrize("case", VENDOR)
+def test_similar_chunks_of_other_programs_are_kept_and_never_refused(tmp_path: Path, case: str) -> None:
+    extra, reported = VENDOR[case]
+    source = wav(tmp_path / "s.wav", cue((1, 100)), adtl(text(1, b"a\0")), *extra)
+    warnings = info(source)["warnings"]
+    assert len(warnings) == len(reported)
+    assert all(name in warning for name, warning in zip(reported, warnings))
+    out = tmp_path / "o.wav"
+    for args in (["copy", str(source), str(source)], ["repair", str(source), "--normalize-chunks"]):
+        done = run_cli(*args, "-o", str(out), "--force")
+        assert done.returncode == 0, done.stderr
+        assert all(chunk in out.read_bytes() for chunk in extra)
+        assert [m["labl"] for m in info(out)["markers"]] == ["a"]
+
+
+def test_short_label_entries_in_another_case_are_kept(tmp_path: Path) -> None:
+    odd = [_chunk(b"LABL", b"ab"), _chunk(b"LTXT", bytes(10))]
+    source = wav(tmp_path / "s.wav", cue((1, 100)), adtl(*odd, text(1, b"a\0", b"Labl")))
+    found = info(source)
+    assert found["markers"][0]["labl"] == "a"
+    assert len(found["warnings"]) == 1 and "Orphan" in found["warnings"][0]
+    out = tmp_path / "o.wav"
+    assert run_cli("repair", str(source), "-o", str(out)).returncode == 0
+    assert all(chunk in out.read_bytes() for chunk in odd)
+
+
+def test_messages_show_plain_chunk_names(tmp_path: Path) -> None:
+    source = wav(tmp_path / "s.wav", text(1, b"lost\0"))
+    assert "The 'labl' chunk outside LIST/adtl is not read" in run_cli("list", str(source)).stderr
+    source.write_bytes(source.read_bytes().replace(b"RIFF", b"RIFX", 1))
+    assert "('RIFX'/'WAVE')" in run_cli("list", str(source)).stderr
 
 
 def test_marker_chunks_in_the_wrong_place_are_reported(tmp_path: Path) -> None:
     source = wav(tmp_path / "s.wav", text(1, b"lost\0"), cue((1, 100)))
     source.write_bytes(source.read_bytes() + cue((2, 200)))
     warnings = "\n".join(info(source)["warnings"])
-    assert "b'labl' chunk outside LIST/adtl" in warnings
-    assert "b'cue ' chunk after the end" in warnings
+    assert "'labl' chunk outside LIST/adtl" in warnings
+    assert "'cue ' chunk after the end" in warnings
 
 
 def test_copy_import_and_repair_report_marker_problems_briefly(tmp_path: Path) -> None:
