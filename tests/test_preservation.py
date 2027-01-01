@@ -264,3 +264,23 @@ def test_unknown_orphans_and_invalid_options(tmp_path):
                  ("export", str(MARKED), "--to", "edl", "--fps", "1e310")]:
         result = run_cli(*args)
         assert result.returncode == 2 and "Traceback" not in result.stderr
+
+
+def test_opaque_adtl_pad_and_raw_terminators(tmp_path):
+    opaque = chunk(b"ZZZZ", b"abc", pad=b"X")
+    raw_label = label(1, b"raw\x80\0\0")
+    raw_description = chunk(b"ltxt", uint(1) + uint(1) + b"rgn " + bytes(8) + b"\0")
+    src = wav(tmp_path / "raw.wav", POINTS, adtl(opaque, raw_label, raw_description))
+    run_cli("repair", str(src), "--in-place", check=True)
+    for item in (opaque, raw_label, raw_description):
+        assert item in src.read_bytes()
+
+
+def test_cannot_write_more_points_than_reader_accepts(tmp_path):
+    from wavcues import cli, riff
+    from unittest.mock import patch
+    out = tmp_path / "too-many.wav"
+    src = wav(tmp_path / "small.wav", POINTS)
+    with patch.object(riff, "MAX_CHUNKS", 3):
+        assert cli.main(["copy", str(src), str(src), "--merge", "-o", str(out)]) == 3
+    assert not out.exists()
