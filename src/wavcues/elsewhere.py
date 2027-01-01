@@ -6,7 +6,6 @@ DOCTYPE is not parsed, so no entity is ever expanded, and sizes are limited.
 
 from __future__ import annotations
 
-import struct
 from dataclasses import dataclass
 from typing import Callable
 from xml.parsers import expat
@@ -27,81 +26,85 @@ class OtherMarkers:
     chunk_id: str
     count: int | None
 
-    def describe(self) -> tuple[str, bool]:
-        """Return a noun phrase and whether it is singular."""
+    def describe(self, outcome: str) -> str:
+        """Say what happened to them, for example "not copied"."""
         if self.count is None:
-            return f"possible markers in {self.where} (could not be checked)", False
-        return f"{self.count} marker{'' if self.count == 1 else 's'} in {self.where}", self.count == 1
+            return f"The {self.chunk_id.strip()} chunk could not be read and may hold markers"
+        if self.count == 1:
+            return f"1 marker in {self.where} was {outcome}"
+        return f"{self.count} markers in {self.where} were {outcome}"
 
 
-class _Refused(Exception):
-    pass
+class _Unreadable(Exception):
+    """The chunk has content that could not be checked from start to end."""
 
 
-def _walk_xml(raw: bytes, start: Callable[[list[str]], None], text: Callable[[str], None]) -> None:
-    """Feed namespace-expanded element paths to `start`. Raise _Refused if unreadable."""
-    data = raw.lstrip(b" \t\r\n").rstrip(b"\0")
-    if b"\0" in data and len(data) & 1:  # UTF-16LE ends in a NUL of its own
-        data += b"\0"
+def _xml_bytes(raw: bytes) -> tuple[bytes, str | None]:
+    """Drop the padding around a document. Return UTF-16 as UTF-8 with that encoding."""
+    utf16 = None
+    if raw[:2] == b"\xff\xfe" or (raw[:1] != b"\0" and raw[1:2] == b"\0"):
+        utf16 = "utf-16-le"
+    elif raw[:2] == b"\xfe\xff" or (raw[:1] == b"\0" and raw[1:2] != b"\0"):
+        utf16 = "utf-16-be"
+    if utf16 is None:
+        return raw.strip(b" \t\r\n\0"), None
+    text = raw[: len(raw) & ~1].decode(utf16)
+    return text.strip("\ufeff \t\r\n\0").encode("utf-8"), "utf-8"
+
+
+def _walk_xml(
+    raw: bytes,
+    start: Callable[[list[str], dict[str, str]], None],
+    text: Callable[[list[str], str], None],
+) -> None:
+    """Report elements by namespace-expanded path. Raise _Unreadable on any problem."""
     path: list[str] = []
-    parser = expat.ParserCreate(namespace_separator=" ")
 
-    def on_start(name: str, _attributes: object) -> None:
+    def on_start(name: str, attributes: dict[str, str]) -> None:
         if len(path) >= MAX_XML_DEPTH:
-            raise _Refused
+            raise _Unreadable
         path.append(name)
-        start(path)
+        start(path, attributes)
 
     def on_doctype(*_args: object) -> None:
-        raise _Refused
+        raise _Unreadable
 
-    parser.StartDoctypeDeclHandler = on_doctype
-    parser.StartElementHandler = on_start
-    parser.EndElementHandler = lambda _name: path.pop()
-    parser.CharacterDataHandler = text
     try:
+        data, encoding = _xml_bytes(raw)
+        parser = expat.ParserCreate(encoding, namespace_separator=" ")
+        parser.StartDoctypeDeclHandler = on_doctype
+        parser.StartElementHandler = on_start
+        parser.EndElementHandler = lambda _name: path.pop()
+        parser.CharacterDataHandler = lambda value: text(path, value)
         parser.Parse(data, True)
-    except expat.ExpatError as exc:
-        # Padding after a complete document does not change what was counted.
-        if exc.code != expat.errors.codes[expat.errors.XML_ERROR_JUNK_AFTER_DOC_ELEMENT]:
-            raise _Refused from exc
-    except (LookupError, ValueError) as exc:
-        raise _Refused from exc
+    except (expat.ExpatError, LookupError, ValueError) as exc:
+        raise _Unreadable from exc
 
 
-def _count_ixml(raw: bytes) -> int | None:
-    plain = raw.replace(b"\0", b"")
-    if b"SYNC_POINT" not in plain:
-        return 0
+def _count_ixml(raw: bytes) -> int:
     filled: list[bool] = []
-    inside = False
+    depth = 0  # of the sync point being read, 0 outside one
 
-    def start(path: list[str]) -> None:
-        nonlocal inside
-        if path[-2:] == ["SYNC_POINT_LIST", "SYNC_POINT"]:
-            filled.append(False)
-            inside = True
-        elif "SYNC_POINT" not in path[-3:]:
-            inside = False
+    def start(path: list[str], attributes: dict[str, str]) -> None:
+        nonlocal depth
+        if [name.rpartition(" ")[2] for name in path[-2:]] == ["SYNC_POINT_LIST", "SYNC_POINT"]:
+            filled.append(bool(attributes))
+            depth = len(path)
+        elif len(path) <= depth:
+            depth = 0
 
-    def text(value: str) -> None:
-        if inside and value.strip():
+    def text(path: list[str], value: str) -> None:
+        if depth and len(path) >= depth and value.strip():
             filled[-1] = True
 
-    try:
-        _walk_xml(raw, start, text)
-    except _Refused:
-        return None if b"<SYNC_POINT>" in plain or b"SYNC_POINT_LOW" in plain else 0
+    _walk_xml(raw, start, text)
     return sum(filled)
 
 
-def _count_xmp(raw: bytes) -> int | None:
-    plain = raw.replace(b"\0", b"")
-    if b"markers" not in plain:
-        return 0
+def _count_xmp(raw: bytes) -> int:
     count = 0
 
-    def start(path: list[str]) -> None:
+    def start(path: list[str], _attributes: dict[str, str]) -> None:
         nonlocal count
         if (
             path[-1] == _RDF + "li"
@@ -111,45 +114,55 @@ def _count_xmp(raw: bytes) -> int | None:
         ):
             count += 1
 
-    try:
-        _walk_xml(raw, start, lambda _value: None)
-    except _Refused:
-        return None if b"startTime" in plain else 0
+    _walk_xml(raw, start, lambda _path, _value: None)
     return count
 
 
-def _count_r64m(raw: bytes) -> int | None:
+def _count_r64m(raw: bytes) -> int:
     # EBU Tech 3306-2009, A.4: 320-byte entries. Bit 0 of the flags marks a valid one.
     if len(raw) % _R64M_ENTRY:
-        return None
+        raise _Unreadable
     return sum(raw[pos] & 1 for pos in range(0, len(raw), _R64M_ENTRY))
 
 
 def _syncsafe(raw: bytes) -> int:
+    if max(raw) > 127:
+        raise _Unreadable
     return raw[0] << 21 | raw[1] << 14 | raw[2] << 7 | raw[3]
 
 
-def _count_id3(raw: bytes) -> int | None:
-    """Count CHAP frames in an ID3v2.3 or ID3v2.4 tag."""
-    if len(raw) < 10 or raw[:3] != b"ID3" or raw[3] not in (3, 4) or b"CHAP" not in raw:
-        return 0
+def _count_id3(raw: bytes) -> int:
+    """Count CHAP frames in an ID3v2 tag. Every frame must lead exactly to the next."""
+    if len(raw) < 10 or raw[:3] != b"ID3" or raw[3] not in (2, 3, 4):
+        raise _Unreadable
     version, flags = raw[3], raw[5]
     body = raw[10 : 10 + _syncsafe(raw[6:10])]
+    if len(body) < _syncsafe(raw[6:10]):
+        raise _Unreadable
+    if version == 2:  # has no chapter frames
+        return 0
     if version == 3 and flags & 0x80:
         body = body.replace(b"\xff\x00", b"\xff")
-    size_of = _syncsafe if version == 4 else lambda b: struct.unpack(">I", b)[0]
+    size_of = _syncsafe if version == 4 else lambda b: int.from_bytes(b, "big")
     pos = 0
-    if flags & 0x40 and len(body) >= 4:
+    if flags & 0x40:
+        if len(body) < 4:
+            raise _Unreadable
         pos = size_of(body[:4]) + (4 if version == 3 else 0)
     count = 0
-    while pos + 10 <= len(body) and body[pos]:
-        count += body[pos : pos + 4] == b"CHAP"
+    while pos < len(body) and body[pos]:
+        frame = body[pos : pos + 4]
+        if pos + 10 > len(body) or not (frame.isalnum() and frame.upper() == frame):
+            raise _Unreadable
+        count += frame == b"CHAP"
         pos += 10 + size_of(body[pos + 4 : pos + 8])
+    if pos > len(body) or body[pos:].strip(b"\0"):
+        raise _Unreadable
     return count
 
 
 # Keyed by lowercase chunk ID.
-_PLACES: dict[bytes, tuple[str, Callable[[bytes], int | None]]] = {
+_PLACES: dict[bytes, tuple[str, Callable[[bytes], int]]] = {
     b"ixml": ("the iXML SYNC_POINT_LIST", _count_ixml),
     b"_pmx": ("Adobe XMP (_PMX)", _count_xmp),
     b"r64m": ("the RF64 marker chunk (r64m)", _count_r64m),
@@ -164,5 +177,11 @@ def may_hold_markers(chunk_id: bytes) -> bool:
 def find_other_markers(chunk_id: bytes, size: int, read: Callable[[int], bytes]) -> OtherMarkers | None:
     """Check one chunk. `read` returns the next bytes of its payload."""
     where, count_in = _PLACES[chunk_id.lower()]
-    count = count_in(read(size)) if size <= MAX_CHECKED_BYTES else None
+    count: int | None = None
+    if size <= MAX_CHECKED_BYTES:
+        raw = read(size)
+        try:
+            count = count_in(raw) if raw.strip(b" \t\r\n\0") else 0
+        except _Unreadable:
+            pass
     return None if count == 0 else OtherMarkers(where, chunk_id.decode("ascii"), count)

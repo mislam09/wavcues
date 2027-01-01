@@ -76,11 +76,12 @@ ELSEWHERE = {
     "ixml-utf16": (b"iXML", ("\ufeff" + sync_points(3)).encode("utf-16-le"), 3, "SYNC_POINT_LIST"),
     "ixml-padded": (b"iXML", sync_points(1).encode() + bytes(100), 1, "SYNC_POINT_LIST"),
     "ixml-uppercase-id": (b"IXML", sync_points(1).encode(), 1, "SYNC_POINT_LIST"),
-    "ixml-broken": (b"iXML", sync_points(2).encode()[:-5], None, "SYNC_POINT_LIST"),
+    "ixml-namespace": (
+        b"iXML", sync_points(1).replace("<BWFXML>", "<BWFXML xmlns='urn:x'>").encode(), 1, "SYNC_POINT_LIST"
+    ),
     "xmp": (b"_PMX", xmp(2), 2, "_PMX"),
     "xmp-other-prefix": (b"_PMX", xmp(1, prefix="dm"), 1, "_PMX"),
     "r64m": (b"r64m", r64m(1, 0x11, 0x10), 2, "r64m"),
-    "r64m-odd-size": (b"r64m", r64m(1)[:-1], None, "r64m"),
     "id3": (b"id3 ", id3([b"TIT2", b"CHAP", b"CHAP"]), 2, "id3"),
 }
 
@@ -117,11 +118,52 @@ def test_markers_elsewhere_are_counted_and_reported(tmp_path: Path, case: str) -
     assert (quiet.returncode, quiet.stderr) == (0, "")
 
 
+DTD = '<!DOCTYPE BWFXML [<!ENTITY a "1">]>'
+BARE = "<BWFXML><SYNC_POINT_LIST><SYNC_POINT id='1'><X>1</X></SYNC_POINT></SYNC_POINT_LIST>"
+UNREADABLE = {
+    "doctype": (b"iXML", (DTD + sync_points(1).replace("480", "&a;")).encode()),
+    "xmp-doctype": (b"_PMX", b"<!DOCTYPE x>" + xmp(1).partition(b"?>")[2]),
+    "ixml-truncated": (b"iXML", BARE.encode()),
+    "ixml-nothing-familiar": (b"iXML", b"<BWFXML><NOTE>caf\xe9</NOTE></BWFXML>"),
+    "ixml-second-document": (b"iXML", b"<BWFXML/>" + sync_points(1).encode()),
+    "ixml-odd-encoding": (b"iXML", sync_points(1).encode("utf-32")),
+    "xmp-truncated": (b"_PMX", b"<x><markers><li name='A'/></markers>"),
+    "r64m-odd-size": (b"r64m", r64m(1)[:-1]),
+    "id3-frame-size": (b"id3 ", id3([b"TIT2", b"CHAP"]).replace(b"TIT2\0\0", b"TIT2\xff\xff", 1)),
+    "id3-v4-size": (b"id3 ", id3([b"TIT2", b"CHAP"], 4).replace(b"\0\x05", b"\0\x85", 1)),
+    "id3-frame-name": (b"id3 ", id3([b"T\1T2", b"CHAP"])),
+    "id3-after-padding": (b"id3 ", id3([b"TIT2", b"\0\0\0\0", b"CHAP"])),
+    "id3-truncated": (b"ID3 ", id3([b"TIT2"])[:-3]),
+    "id3-unknown": (b"id3 ", b"something else"),
+}
+
+
+@pytest.mark.parametrize("case", UNREADABLE)
+def test_an_unreadable_chunk_may_hold_markers(tmp_path: Path, case: str) -> None:
+    cid, payload = UNREADABLE[case]
+    source = wav(tmp_path / "s.wav", _chunk(cid, payload), cue((1, 10)))
+    found = info(source)
+    assert [(o["chunk"], o["count"]) for o in found["other_markers"]] == [(cid.decode(), None)]
+    expected = f"The {cid.decode().strip()} chunk could not be read and may hold markers"
+    assert found["warnings"] == [expected]
+    for command in (["copy", str(source), str(source)], ["repair", str(source)]):
+        done = run_cli(*command, "-o", str(tmp_path / "o.wav"), "--force")
+        assert done.returncode == 0
+        assert (expected in done.stderr) == (command[0] == "copy")
+
+
+def test_nested_sync_point_content_counts(tmp_path: Path) -> None:
+    body = b"<B><SYNC_POINT_LIST><SYNC_POINT><A><B><C>480</C></B></A></SYNC_POINT></SYNC_POINT_LIST></B>"
+    found = info(wav(tmp_path / "s.wav", _chunk(b"iXML", body)))
+    assert [o["count"] for o in found["other_markers"]] == [1]
+
+
 def test_ordinary_metadata_gives_no_warning(tmp_path: Path) -> None:
     ordinary = [
         _chunk(b"iXML", sync_points(0).encode()),
         _chunk(b"iXML", b"<BWFXML><SYNC_POINT_LIST><SYNC_POINT> </SYNC_POINT></SYNC_POINT_LIST></BWFXML>"),
-        _chunk(b"iXML", b"<BWFXML><NOTE>caf\xe9 & more</NOTE>"),
+        _chunk(b"iXML", bytes(500)),
+        _chunk(b"iXML", b"<?xml version='1.0' encoding='ISO-8859-1'?><BWFXML>caf\xe9</BWFXML> \0 \0"),
         _chunk(b"_PMX", xmp(0)),
         _chunk(b"r64m", r64m(0, 0x10)),
         _chunk(b"id3 ", id3([b"TIT2"]) + b"CHAP"),
@@ -160,7 +202,7 @@ def test_hostile_xml_is_not_expanded(tmp_path: Path, bomb: str) -> None:
     found = info(source)
     assert time.monotonic() - started < 10
     assert [o["count"] for o in found["other_markers"]] == [None]
-    assert "could not be checked" in found["warnings"][0]
+    assert "could not be read" in found["warnings"][0]
 
 
 def test_region_saved_as_a_sampler_loop(tmp_path: Path) -> None:

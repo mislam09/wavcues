@@ -258,10 +258,7 @@ class WavDocument:
 
     def unread(self, verb: str, *, loops: bool = True) -> list[str]:
         """Describe marker data that wavcues does not read, for example "not copied"."""
-        out = []
-        for other in self.other_markers:
-            what, single = other.describe()
-            out.append(f"{what} {'was' if single else 'were'} {verb}")
+        out = [other.describe(verb) for other in self.other_markers]
         if loops and self.looped_markers:
             cue_id, end = self.looped_markers[0]
             more = len(self.looped_markers) - 1
