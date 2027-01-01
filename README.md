@@ -174,7 +174,7 @@ Exit codes:
 - Does not synthesize or alter `smpl` loop points; it preserves the `smpl` chunk verbatim.
 - Does not support importing DaVinci Resolve marker EDL files (export only).
 - Does not support `BW64` containers or non-WAV containers (FLAC, MP3, M4A, AIFF, CAF), or compressed WAVs lacking a `fact` chunk.
-- Has not been tested against real Sound Devices 722, Zoom, WaveLab, Pro Tools, Cubase, REAPER, Audacity, or DaVinci Resolve installations; do not assume untested vendor quirks are handled.
+- Has been tried on only one real recording with named markers, from a Zoom handheld recorder, and has not been tested against WaveLab, Pro Tools, Cubase, REAPER, Audacity, or DaVinci Resolve installations. Compare `wavcues list` before and after on a file from your own device first.
 
 ## Format basis
 
@@ -190,7 +190,7 @@ Tested on this repository's synthetic fixture `tests/fixtures/marked.wav` (48 kH
 - `ffmpeg` 9.1 / `ffprobe` 9.1: `ffprobe` reads 3 chapters but drops `tags.title` on chapters 2 and 3 after chapter 1's `note`. `ffmpeg -c copy` to WAV and encoding to FLAC both output 0 chapters. `ffmetadata` output from `wavcues` is read cleanly by `ffmpeg` 9.1 / `ffprobe` 9.1.
 - `wavinfo` 4.0.2: reads all 3 markers (`frame`, `label`, `note`, `length`) and `bext.time_reference` accurately, and confirms the 48 kHz copy and repair outputs. Its range-label reader raises a codec lookup error on the 96 kHz copy, whose region length and text were checked directly in the output bytes. Uses Latin-1/cp1252 by default (`info_encoding="utf-8"` decodes UTF-8 labels cleanly).
 - `wavefile` 11.0.0 (Node 22.23.5): throws `TypeError: Cannot read properties of undefined (reading 'start')` on `marked.wav` and `reordered.wav`; overwrites `labl` with `note` on `non_ascii.wav`; reports empty `cues: []` on `rf64_small.wav`. Writes cue positions into `dwSampleOffset` with `dwPosition=0`, which `wavcues` reads accurately. After `wavcues repair malformed.wav -o fixed.wav`, `wavefile` reads all 3 repaired cue points cleanly with unique IDs and sorted frames.
-- `wavcues` 0.1.1: preserves `data` and all non-cue/non-`LIST/adtl` chunks byte-for-byte (verified by SHA-256 via `tests/riff_walker.py`), keeps `labl`/`note`/`ltxt` strictly separate, preserves raw non-UTF-8 label bytes untouched, handles RF64 >4 GiB in streaming mode, repairs deterministic framing issues, and round-trips Audacity labels, REAPER CSV, wavcues CSV, and `ffmetadata`.
+- `wavcues` 0.1.2: preserves `data` and all non-cue/non-`LIST/adtl` chunks byte-for-byte (verified by SHA-256 via `tests/riff_walker.py`), keeps `labl`/`note`/`ltxt` strictly separate, preserves raw non-UTF-8 label bytes untouched, handles RF64 >4 GiB in streaming mode, repairs deterministic framing issues, and round-trips Audacity labels, REAPER CSV, wavcues CSV, and `ffmetadata`.
 
 Note on DAW/app testing: Audacity, REAPER, and DaVinci Resolve GUI applications were not run locally.
 

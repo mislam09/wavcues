@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.2 - 2027-01-01
+
+- Read marker names from files that store them in a `list` chunk instead of `LIST`, as at least one Zoom handheld recorder does. Versions 0.1.0 and 0.1.1 copied such markers without their names and gave no warning. If you used them on such a file, run the copy again from the original recording.
+
 ## 0.1.1 - 2027-01-01
 
 - Create new outputs on filesystems without hard links, such as exFAT cards and drives. Version 0.1.0 failed there with exit 1 unless `--force` was given. A file that appears at the output path in the meantime is still never overwritten.

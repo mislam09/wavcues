@@ -590,7 +590,7 @@ def parse_wav(
                 if len(raw_cues) > MAX_CHUNKS:
                     raise MalformedFileError("Too many cue points")
 
-            elif cid == b"LIST":
+            elif cid.upper() == b"LIST":  # Zoom handheld recorders write `list`
                 if eff_size < 4:
                     raise MalformedFileError(f"LIST chunk at offset {pos} shorter than 4 bytes")
                 else:

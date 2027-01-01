@@ -211,7 +211,7 @@ class ChunkSpan:
     @property
     def is_cue_or_adtl(self) -> bool:
         return self.chunk_id == b"cue " or (
-            self.chunk_id == b"LIST" and self.list_type == b"adtl"
+            self.chunk_id.upper() == b"LIST" and self.list_type == b"adtl"
         )
 
     def to_dict(self) -> dict[str, Any]:
