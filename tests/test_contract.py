@@ -13,7 +13,6 @@ import hashlib
 import json
 import os
 import random
-import resource
 import shutil
 import struct
 import subprocess
@@ -274,7 +273,14 @@ def test_copy_merge_mode_and_normalize_chunks(tmp_path: Path) -> None:
 
 def test_copy_preserves_rf64_container(tmp_path: Path) -> None:
     out = tmp_path / "rf64_out.wav"
-    run_cli("copy", str(MARKED), str(RF64_SMALL), "-o", str(out), check=True)
+    # marked.wav has region 3 ending at frame 120000; rf64_small.wav has 96000 frames.
+    # Without --clamp this must refuse with exit 4.
+    refused = run_cli("copy", str(MARKED), str(RF64_SMALL), "-o", str(out))
+    assert refused.returncode == 4
+    assert not out.exists()
+
+    # With --clamp it preserves RF64 container, updates ds64, and clamps region 3 length to 24000.
+    run_cli("copy", str(MARKED), str(RF64_SMALL), "--clamp", "-o", str(out), check=True)
     src = walk_riff(RF64_SMALL)
     dst = walk_riff(out)
     assert dst.form == b"RF64"
@@ -282,6 +288,10 @@ def test_copy_preserves_rf64_container(tmp_path: Path) -> None:
     assert dst.data_size_64 == src.data_size_64
     assert dst.data_sha256() == src.data_sha256()
     assert dst.preserved_chunks() == src.preserved_chunks()
+
+    info = json.loads(run_cli("list", str(out), "--json", check=True).stdout)
+    assert info["markers"][2]["frame"] == 72000
+    assert info["markers"][2]["ltxt"]["length"] == 24000
 
 
 # ---------------------------------------------------------------------------
@@ -634,6 +644,12 @@ def test_fuzz_malformed_inputs(tmp_path: Path) -> None:
 
 
 def test_streaming_over_4gb_rf64(tmp_path: Path) -> None:
+    if shutil.disk_usage(tmp_path).free < 6 * 1024**3:
+        pytest.skip("Insufficient free disk space (< 6 GiB) for >4 GiB RF64 test")
+    try:
+        import resource
+    except ImportError:
+        resource = None  # type: ignore[assignment]
     # Build a valid sparse RF64 file slightly larger than 4 GiB and check peak RSS stays tiny.
     big = tmp_path / "big_rf64.wav"
     out = tmp_path / "big_rf64_out.wav"
@@ -666,18 +682,107 @@ def test_streaming_over_4gb_rf64(tmp_path: Path) -> None:
         assert info["markers"][0]["labl"] == "BigFile"
 
         # Copy markers from marked.wav onto the >4 GiB RF64 file in streaming fashion
-        rss_before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+        rss_before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss if resource else 0
         run_cli("copy", str(MARKED), str(big), "-o", str(out), check=True)
-        rss_after = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+        rss_after = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss if resource else 0
 
         out_info = json.loads(run_cli("list", str(out), "--json", check=True).stdout)
         assert out_info["format"] == "RF64"
         assert out_info["frame_count"] == sample_count
         assert [m["labl"] for m in out_info["markers"]] == ["Intro", "Odd!", "Chorus Region"]
 
-        # macOS reports ru_maxrss in bytes, Linux in KiB.
-        peak_bytes = rss_after if sys.platform == "darwin" else rss_after * 1024
-        assert peak_bytes < 128 * 1024 * 1024, f"Peak RSS too high: {peak_bytes} bytes (before={rss_before})"
+        if resource is not None:
+            # macOS reports ru_maxrss in bytes, Linux in KiB.
+            peak_bytes = rss_after if sys.platform == "darwin" else rss_after * 1024
+            assert peak_bytes < 128 * 1024 * 1024, f"Peak RSS too high: {peak_bytes} bytes (before={rss_before})"
     finally:
         big.unlink(missing_ok=True)
         out.unlink(missing_ok=True)
+
+
+def test_windows_crlf_and_ffmeta_escaping_and_empty_import(tmp_path: Path) -> None:
+    # CRLF Audacity labels
+    aud = tmp_path / "crlf.txt"
+    aud.write_bytes(b"0.250000\t0.250000\tOne\r\n0.500000\t1.000000\tTwo\r\n")
+    out_aud = tmp_path / "crlf_aud.wav"
+    run_cli("import", str(CLEAN), "--from", "audacity", str(aud), "-o", str(out_aud), check=True)
+    info = json.loads(run_cli("list", str(out_aud), "--json", check=True).stdout)
+    assert [(m["frame"], m["labl"]) for m in info["markers"]] == [(12000, "One"), (24000, "Two")]
+    assert info["markers"][1]["ltxt"]["length"] == 24000
+
+    # CRLF REAPER CSV with H:MM:SS.mmm and M:SS.mmm
+    rcsv = tmp_path / "reaper_crlf.csv"
+    rcsv.write_bytes(
+        b"#,Name,Start,End,Length,Color\r\n"
+        b"M1,Start,0:00.500,,,\r\n"
+        b"R2,Span,0:00:01.000,0:00:02.000,0:00:01.000,\r\n"
+    )
+    out_rcsv = tmp_path / "crlf_rcsv.wav"
+    run_cli("import", str(CLEAN), "--from", "reaper-csv", str(rcsv), "-o", str(out_rcsv), check=True)
+    ri = json.loads(run_cli("list", str(out_rcsv), "--json", check=True).stdout)
+    assert [(m["frame"], m["labl"]) for m in ri["markers"]] == [(24000, "Start"), (48000, "Span")]
+    assert ri["markers"][1]["ltxt"]["length"] == 48000
+
+    # Special chars in ffmetadata round-trip (=, ;, #, \, newline)
+    special_csv = tmp_path / "special.csv"
+    special_csv.write_text(
+        'id,frame,length,purpose,labl,note,ltxt_text,country,language,dialect,codepage\n'
+        '1,1000,2000,rgn ,"a=b;c#d\\e","line1\nline2","desc=1;2",0,0,0,0\n',
+        encoding="utf-8",
+    )
+    sp_wav = tmp_path / "sp.wav"
+    sp_meta = tmp_path / "sp.ffmeta"
+    sp_back = tmp_path / "sp_back.wav"
+    run_cli("import", str(CLEAN), "--from", "csv", str(special_csv), "-o", str(sp_wav), check=True)
+    run_cli("export", str(sp_wav), "--to", "ffmetadata", "-o", str(sp_meta), check=True)
+    run_cli("import", str(CLEAN), "--from", "ffmetadata", str(sp_meta), "-o", str(sp_back), check=True)
+    si = json.loads(run_cli("list", str(sp_back), "--json", check=True).stdout)
+    assert si["markers"][0]["labl"] == "a=b;c#d\\e"
+    assert si["markers"][0]["note"] == "line1\nline2"
+    assert si["markers"][0]["ltxt"]["text"] == "desc=1;2"
+
+    # Empty import removes cue and LIST/adtl while preserving data and other chunks
+    empty_txt = tmp_path / "empty.txt"
+    empty_txt.write_text("", encoding="utf-8")
+    cleared = tmp_path / "cleared.wav"
+    run_cli("import", str(MARKED), "--from", "audacity", str(empty_txt), "-o", str(cleared), check=True)
+    assert walk_riff(cleared).data_sha256() == walk_riff(MARKED).data_sha256()
+    assert walk_riff(cleared).preserved_chunks() == walk_riff(MARKED).preserved_chunks()
+    assert json.loads(run_cli("list", str(cleared), "--json", check=True).stdout)["markers"] == []
+
+
+def test_repair_transcodes_cp1252_to_utf8(tmp_path: Path) -> None:
+    src = tmp_path / "cp1252.wav"
+    out = tmp_path / "cp1252_fixed.wav"
+    fmt = struct.pack("<4sIHHIIHH", b"fmt ", 16, 1, 1, 48000, 96000, 2, 16)
+    data = struct.pack("<4sI", b"data", 4000) + b"\x00" * 4000
+    cue = struct.pack("<4sII", b"cue ", 4 + 24, 1) + struct.pack("<II4sIII", 1, 100, b"data", 0, 0, 100)
+    raw_lbl = "Café".encode("cp1252") + b"\x00"  # b'Caf\xe9\x00' (invalid UTF-8)
+    lbl = struct.pack("<4sII", b"labl", 4 + len(raw_lbl), 1) + raw_lbl
+    if len(raw_lbl) & 1:
+        lbl += b"\x00"
+    adtl = struct.pack("<4sI", b"LIST", 4 + len(lbl)) + b"adtl" + lbl
+    body = b"WAVE" + fmt + data + cue + adtl
+    src.write_bytes(struct.pack("<4sI", b"RIFF", len(body)) + body)
+
+    run_cli("repair", str(src), "-o", str(out), check=True)
+    info = json.loads(run_cli("list", str(out), "--json", check=True).stdout)
+    assert info["markers"][0]["labl"] == "Café"
+    assert info["warnings"] == []
+
+
+def test_permission_denied_output_fails_cleanly(tmp_path: Path) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root bypasses chmod read-only check")
+    ro_dir = tmp_path / "ro"
+    ro_dir.mkdir()
+    ro_dir.chmod(0o555)
+    try:
+        out = ro_dir / "out.wav"
+        proc = run_cli("repair", str(MARKED), "-o", str(out))
+        assert proc.returncode != 0
+        assert proc.stderr.strip()
+        assert not out.exists()
+    finally:
+        ro_dir.chmod(0o755)
+

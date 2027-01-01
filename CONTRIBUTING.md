@@ -1,0 +1,25 @@
+# Contributing
+
+## Set up
+
+Requires Python 3.10+. No runtime dependencies are needed.
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+pip install -e . pytest wavinfo==4.0.2
+```
+
+## Run tests
+
+```sh
+pytest -v
+```
+
+`tests/test_contract.py` runs against the independent chunk walker in `tests/riff_walker.py`, `wavinfo` (when installed), and Node `wavefile@11.0.0` (when available). All test fixtures are generated deterministically by `tests/fixtures/make_fixtures.py`.
+
+## Add a marker format
+
+1. Add `export_<fmt>` and `import_<fmt>` (if bidirectional) in `src/wavcues/formats.py`, citing the official format documentation or application source in a comment.
+2. Wire the format name into `export` and/or `import` choices in `src/wavcues/cli.py`.
+3. Add round-trip and malformed-input tests in `tests/test_contract.py`, checking `data` and non-cue chunk SHA-256 preservation via `walk_riff`.
