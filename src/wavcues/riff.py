@@ -7,6 +7,7 @@ never decoded or loaded into RAM.
 
 from __future__ import annotations
 
+import io
 import os
 import stat
 import struct
@@ -29,6 +30,7 @@ from .model import (
 
 STREAM_BLOCK_SIZE = 4 * 1024 * 1024  # 4 MiB streaming buffer
 RIFF_MAX_SIZE = 0xFFFFFFFF
+MAX_CHUNKS = 100_000
 _KNOWN_ADTL_SUBCHUNKS = {b"labl", b"note", b"ltxt", b"file"}
 _TEXT_ADTL_SUBCHUNKS = {b"labl", b"note", b"ltxt"}
 
@@ -89,56 +91,46 @@ def _parse_bext(payload: bytes) -> BextInfo | None:
 
 
 def _chain_reaches_end(
-    fh: BinaryIO,
-    start_pos: int,
-    limit: int,
-    form: bytes,
-    ds64_data_size: int | None,
-    ds64_map: dict[bytes, int],
+    fh: BinaryIO, pos: int, limit: int, sizes: dict[bytes, deque[int]],
 ) -> bool:
-    """Return True if valid printable chunk headers chain cleanly from start_pos to limit."""
-    pos = start_pos
-    hops = 0
-    while pos < limit and hops < 1024:
-        if limit - pos == 1:
+    """Check one strictly padded suffix without consuming RF64 table entries."""
+    seen: dict[bytes, int] = defaultdict(int)
+    for _ in range(MAX_CHUNKS):
+        if pos == limit:
+            return True
+        if pos + 1 == limit:
             fh.seek(pos)
             return fh.read(1) == b"\x00"
         if pos + 8 > limit:
             return False
         fh.seek(pos)
-        hdr = fh.read(8)
-        cid, csize = struct.unpack("<4sI", hdr)
+        cid, size = struct.unpack("<4sI", fh.read(8))
         if not _is_valid_fourcc(cid):
             return False
-        eff = csize
-        if form == b"RF64" and csize == RIFF_MAX_SIZE:
-            if cid == b"data" and ds64_data_size is not None:
-                eff = ds64_data_size
-            elif cid in ds64_map:
-                eff = ds64_map[cid]
-            else:
+        if size == RIFF_MAX_SIZE:
+            if seen[cid] >= len(sizes.get(cid, ())):
                 return False
-        nxt = pos + 8 + eff
-        if nxt > limit:
-            return False
-        if eff & 1 and nxt < limit:
-            nxt += 1
-        pos = nxt
-        hops += 1
-    return pos == limit
+            size = sizes[cid][seen[cid]]
+            seen[cid] += 1
+        pos += 8 + size
+        if size & 1 and pos < limit:
+            pos += 1
+    raise MalformedFileError("Chunk lookahead exceeded the supported count")
 
 
-def _is_all_zeros(fh: BinaryIO, offset: int, size: int) -> bool:
-    fh.seek(offset)
-    remaining = size
-    while remaining > 0:
-        buf = fh.read(min(remaining, 1024 * 1024))
-        if not buf:
-            return False
-        if any(buf):
-            return False
-        remaining -= len(buf)
-    return True
+def _pad_present(
+    fh: BinaryIO, end: int, limit: int, sizes: dict[bytes, deque[int]],
+) -> bool:
+    if end == limit:
+        return False
+    fh.seek(end)
+    if not _is_valid_fourcc(fh.read(4)):
+        return True
+    if not _chain_reaches_end(fh, end, limit, sizes):
+        return True
+    if _chain_reaches_end(fh, end + 1, limit, sizes):
+        raise MalformedFileError(f"Ambiguous pad byte at offset {end}")
+    return False
 
 
 def _parse_cue_chunk(
@@ -153,7 +145,9 @@ def _parse_cue_chunk(
             f"`cue ` chunk declares {count} points ({expected} bytes) but chunk is {len(payload)} bytes"
         )
     if expected < len(payload):
-        warnings.append(f"`cue ` chunk has {len(payload) - expected} trailing bytes")
+        raise MalformedFileError("Unexpected trailing bytes in cue chunk")
+    if count > MAX_CHUNKS:
+        raise MalformedFileError("Too many cue points")
     entries: list[tuple[int, int, str, int, int, int]] = []
     for i in range(count):
         off = 4 + i * 24
@@ -187,23 +181,24 @@ def _parse_adtl_subchunks(
     """
     items: list[tuple[bytes, int | None, bytes, str | None, LtxtEntry | None]] = []
     pos = 4
+    stream = io.BytesIO(payload)
     total = len(payload)
     while pos < total:
         # Tolerate a single trailing NUL pad byte at end of LIST chunk.
         if total - pos == 1 and payload[pos] == 0:
             break
-        if pos + 8 > total:
-            warnings.append(f"Truncated LIST/adtl subchunk header at offset {pos}")
-            break
+        if pos + 8 > total or len(items) >= MAX_CHUNKS:
+            raise MalformedFileError(f"Invalid LIST/adtl subchunk count or header at {pos}")
         scid, scsize = struct.unpack_from("<4sI", payload, pos)
+        if not _is_valid_fourcc(scid):
+            raise MalformedFileError(f"Invalid adtl chunk ID at {pos}")
         start = pos + 8
         end = start + scsize
         if end > total:
-            warnings.append(
+            raise MalformedFileError(
                 f"LIST/adtl subchunk {scid!r} at offset {pos} declares {scsize} bytes "
                 f"exceeding LIST payload ({total} bytes)"
             )
-            break
         data = payload[start:end]
 
         if scid == b"labl" and len(data) >= 4:
@@ -252,21 +247,17 @@ def _parse_adtl_subchunks(
             )
             items.append((scid, cue_id, data, text, entry))
         else:
-            cue_id = struct.unpack_from("<I", data, 0)[0] if len(data) >= 4 else None
+            cue_id = struct.unpack_from("<I", data, 0)[0] if scid == b"file" and len(data) >= 4 else None
             if scid in _TEXT_ADTL_SUBCHUNKS:
-                warnings.append(f"LIST/adtl subchunk {scid!r} is too short ({len(data)} bytes)")
+                raise MalformedFileError(f"LIST/adtl subchunk {scid!r} is too short ({len(data)} bytes)")
             items.append((scid, cue_id, data, None, None))
 
+        pos = end
         if scsize & 1:
-            if end < total and end + 4 <= total and payload[end : end + 4] in _KNOWN_ADTL_SUBCHUNKS:
-                warnings.append(
-                    f"LIST/adtl subchunk {scid!r} (odd size {scsize}) missing pad byte"
-                )
-                pos = end
+            if _pad_present(stream, end, total, {}):
+                pos += 1
             else:
-                pos = end + 1
-        else:
-            pos = end
+                warnings.append(f"LIST/adtl subchunk {scid!r} missing pad byte")
 
     return items
 
@@ -373,58 +364,9 @@ def _attach_adtl(
     return orphans
 
 
-def _try_extend_truncated_list(
-    fh: BinaryIO,
-    payload_offset: int,
-    declared_size: int,
-    parse_limit: int,
-    form: bytes,
-    ds64_data_size: int | None,
-    ds64_map: dict[bytes, int],
-) -> int | None:
-    """When a LIST/adtl size appears truncated mid-list, find an unambiguous new size.
-
-    Returns the recovered payload size iff walking valid adtl subchunks lands at a
-    valid top-level chunk header whose chain ends cleanly at parse_limit.
-    """
-    pos = payload_offset + declared_size
-    if pos < parse_limit and (declared_size & 1):
-        # Also allow missing pad after declared end.
-        pass
-    cur = pos
-    if cur + 4 <= parse_limit:
-        fh.seek(cur)
-        if fh.read(4) not in _KNOWN_ADTL_SUBCHUNKS:
-            if cur + 1 + 4 <= parse_limit:
-                fh.seek(cur + 1)
-                if fh.read(4) in _KNOWN_ADTL_SUBCHUNKS:
-                    cur += 1
-                else:
-                    return None
-            else:
-                return None
-    while cur < parse_limit:
-        if cur + 8 > parse_limit:
-            return None
-        fh.seek(cur)
-        scid, scsize = struct.unpack("<4sI", fh.read(8))
-        if scid not in _KNOWN_ADTL_SUBCHUNKS:
-            break
-        nxt = cur + 8 + scsize
-        if nxt > parse_limit:
-            return None
-        if scsize & 1 and nxt < parse_limit:
-            fh.seek(nxt)
-            peek = fh.read(4)
-            if peek not in _KNOWN_ADTL_SUBCHUNKS:
-                nxt += 1
-        cur = nxt
-        if cur == parse_limit or _chain_reaches_end(fh, cur, parse_limit, form, ds64_data_size, ds64_map):
-            return cur - payload_offset
-    return None
-
-
-def parse_wav(path: Path, *, label_encoding: str | None = None) -> WavDocument:
+def parse_wav(
+    path: Path, *, label_encoding: str | None = None, repair: bool = False
+) -> WavDocument:
     """Parse a RIFF/WAVE or RF64 file in streaming fashion (no PCM loaded)."""
     if not path.exists():
         raise MalformedFileError(f"File not found: {path}")
@@ -456,7 +398,7 @@ def parse_wav(path: Path, *, label_encoding: str | None = None) -> WavDocument:
     ds64_sample_count: int | None = None
     ds64_riff_64: int | None = None
     ds64_table: list[tuple[bytes, int]] = []
-    ds64_map: dict[bytes, int] = {}
+    sizes: dict[bytes, deque[int]] = defaultdict(deque)
 
     trailing_offset: int | None = None
     trailing_size = 0
@@ -474,46 +416,20 @@ def parse_wav(path: Path, *, label_encoding: str | None = None) -> WavDocument:
             )
         fmt_name = form.decode("ascii")
 
+        # A complete declared container always wins, regardless of the suffix.
         parse_limit = file_size
         if form == b"RIFF":
-            declared_end = 8 + declared_riff_size
-            if declared_end < file_size:
-                fh.seek(declared_end)
-                peek = fh.read(4)
-                extra_len = file_size - declared_end
-                riff_chain_ok = _chain_reaches_end(fh, 12, declared_end, form, None, {})
-                if riff_chain_ok and _is_all_zeros(fh, declared_end, min(extra_len, 4096)) and _is_all_zeros(
-                    fh, declared_end, extra_len
-                ):
-                    parse_limit = declared_end
-                    trailing_offset = declared_end
-                    trailing_size = extra_len
-                    warnings.append(
-                        f"Ignoring and preserving {extra_len} trailing zero byte(s) after declared RIFF size"
-                    )
-                elif riff_chain_ok and (peek.startswith(b"TAG") or not _is_valid_fourcc(peek)):
-                    parse_limit = declared_end
-                    trailing_offset = declared_end
-                    trailing_size = extra_len
-                    warnings.append(
-                        f"Ignoring and preserving {extra_len} trailing byte(s) after declared RIFF size"
-                    )
-                else:
-                    warnings.append(
-                        f"RIFF declared size {declared_riff_size} does not match file size - 8 ({file_size - 8})"
-                    )
-            elif declared_end > file_size:
-                warnings.append(
-                    f"RIFF declared size {declared_riff_size} exceeds file size - 8 ({file_size - 8})"
-                )
+            parse_limit = 8 + declared_riff_size
+            if parse_limit > file_size:
+                if not repair:
+                    raise MalformedFileError("Declared RIFF size exceeds file size")
+                warnings.append("Correcting oversized RIFF declaration")
+                parse_limit = file_size
 
         pos = 12
         while pos < parse_limit:
-            if parse_limit - pos == 1:
-                fh.seek(pos)
-                if fh.read(1) == b"\x00":
-                    warnings.append("Extra trailing pad byte at end of container")
-                    break
+            if len(chunks) >= MAX_CHUNKS:
+                raise MalformedFileError("Too many RIFF chunks")
             if pos + 8 > parse_limit:
                 raise MalformedFileError(
                     f"Truncated chunk header at offset {pos} (limit {parse_limit})"
@@ -523,64 +439,56 @@ def parse_wav(path: Path, *, label_encoding: str | None = None) -> WavDocument:
             payload_offset = pos + 8
             eff_size = declared_size
 
-            # Detect a truncated LIST/adtl chunk whose next subchunk spilled to top level.
-            if cid in _TEXT_ADTL_SUBCHUNKS and any(c.list_type == b"adtl" for c in chunks):
+            if not _is_valid_fourcc(cid):
+                raise MalformedFileError(f"Invalid chunk ID at offset {pos}")
+            if form == b"RF64" and pos == 12 and cid != b"ds64":
+                raise MalformedFileError("RF64 requires ds64 as its first chunk")
+            # A top-level text chunk could also be a continuation of an undersized LIST.
+            if cid in _KNOWN_ADTL_SUBCHUNKS and adtl_payloads:
                 raise MalformedFileError(
                     f"LIST/adtl declared size appears truncated: encountered {cid!r} at top level (offset {pos})"
                 )
 
             if form == b"RF64" and declared_size == RIFF_MAX_SIZE:
-                if cid == b"data" and ds64_data_size is not None:
-                    eff_size = ds64_data_size
-                elif cid in ds64_map:
-                    eff_size = ds64_map[cid]
+                if not sizes[cid]:
+                    raise MalformedFileError(f"RF64 chunk {cid!r} lacks a ds64 entry")
+                eff_size = sizes[cid].popleft()
+
+            end = payload_offset + eff_size
+            if end > parse_limit:
+                # Only repair a declaration cutting through a known payload. Never
+                # extend a container ending at a complete chunk boundary.
+                if repair and end <= file_size and payload_offset < parse_limit:
+                    warnings.append("Correcting undersized container declaration")
+                    parse_limit = file_size
                 else:
                     raise MalformedFileError(
-                        f"RF64 chunk {cid!r} uses 0xFFFFFFFF size without a ds64 entry"
+                        f"Chunk {cid!r} at offset {pos} declares {eff_size} bytes "
+                        f"which exceeds container limit {parse_limit}"
                     )
-
-            if payload_offset + eff_size > parse_limit:
-                raise MalformedFileError(
-                    f"Chunk {cid!r} at offset {pos} declares {eff_size} bytes "
-                    f"which exceeds container limit {parse_limit}"
-                )
 
             list_type: bytes | None = None
             if cid == b"ds64":
-                if eff_size < 28:
-                    raise MalformedFileError(
-                        f"RF64 `ds64` chunk too short ({eff_size} bytes; need >= 28)"
-                    )
-                ds = fh.read(eff_size)
-                ds64_riff_64, ds64_data_size, ds64_sample_count, table_len = struct.unpack_from(
-                    "<QQQI", ds, 0
+                if form != b"RF64" or pos != 12 or eff_size < 28:
+                    raise MalformedFileError("Invalid ds64 location or length")
+                ds64_riff_64, ds64_data_size, ds64_sample_count, table_len = struct.unpack(
+                    "<QQQI", fh.read(28)
                 )
-                if 28 + table_len * 12 > eff_size:
-                    raise MalformedFileError(
-                        f"ds64 table length {table_len} exceeds chunk size {eff_size}"
-                    )
-                for i in range(table_len):
-                    tid, tsize = struct.unpack_from("<4sQ", ds, 28 + i * 12)
+                if table_len > MAX_CHUNKS or 28 + table_len * 12 != eff_size:
+                    raise MalformedFileError("Unsupported ds64 table length or extension")
+                sizes[b"data"].append(ds64_data_size)
+                for _ in range(table_len):
+                    tid, tsize = struct.unpack("<4sQ", fh.read(12))
                     ds64_table.append((tid, tsize))
-                    ds64_map[tid] = tsize
-                declared_end = 8 + ds64_riff_64
-                if declared_end < file_size:
-                    extra_len = file_size - declared_end
-                    if _is_all_zeros(fh, declared_end, extra_len):
-                        parse_limit = declared_end
-                        trailing_offset = declared_end
-                        trailing_size = extra_len
-                        warnings.append(
-                            f"Ignoring and preserving {extra_len} trailing zero byte(s) after ds64 riffSize"
-                        )
-                    else:
-                        warnings.append(
-                            f"ds64 riffSize {ds64_riff_64} does not match file size - 8 ({file_size - 8})"
-                        )
-                elif declared_end > file_size:
-                    warnings.append(
-                        f"ds64 riffSize {ds64_riff_64} exceeds file size - 8 ({file_size - 8})"
-                    )
+                    sizes[tid].append(tsize)
+                parse_limit = 8 + ds64_riff_64
+                if parse_limit > file_size:
+                    if not repair:
+                        raise MalformedFileError("Declared RF64 size exceeds file size")
+                    warnings.append("Correcting oversized RF64 declaration")
+                    parse_limit = file_size
+                if parse_limit < end:
+                    raise MalformedFileError("RF64 size ends inside ds64")
 
             elif cid == b"fmt ":
                 if eff_size < 16:
@@ -607,6 +515,8 @@ def parse_wav(path: Path, *, label_encoding: str | None = None) -> WavDocument:
                 have_plst = True
 
             elif cid == b"data":
+                if have_data:
+                    raise MalformedFileError("Multiple data chunks are unsupported")
                 data_size = eff_size
                 have_data = True
 
@@ -621,34 +531,10 @@ def parse_wav(path: Path, *, label_encoding: str | None = None) -> WavDocument:
 
             elif cid == b"LIST":
                 if eff_size < 4:
-                    warnings.append(f"LIST chunk at offset {pos} shorter than 4 bytes")
+                    raise MalformedFileError(f"LIST chunk at offset {pos} shorter than 4 bytes")
                 else:
                     list_type = fh.read(4)
                     if list_type == b"adtl":
-                        # Check if declared LIST/adtl size stops early before more adtl subchunks.
-                        cand_end = payload_offset + eff_size
-                        if cand_end < parse_limit:
-                            fh.seek(cand_end)
-                            peek = fh.read(4)
-                            if peek in _TEXT_ADTL_SUBCHUNKS:
-                                recovered = _try_extend_truncated_list(
-                                    fh,
-                                    payload_offset,
-                                    eff_size,
-                                    parse_limit,
-                                    form,
-                                    ds64_data_size,
-                                    ds64_map,
-                                )
-                                if recovered is None:
-                                    raise MalformedFileError(
-                                        f"LIST/adtl chunk at offset {pos} has truncated size ({eff_size}) "
-                                        f"that cannot be unambiguously recovered"
-                                    )
-                                warnings.append(
-                                    f"Recovered truncated LIST/adtl size from {eff_size} to {recovered} bytes"
-                                )
-                                eff_size = recovered
                         if eff_size > 64 * 1024 * 1024:
                             raise MalformedFileError(
                                 f"LIST/adtl chunk unexpectedly large ({eff_size} bytes)"
@@ -656,38 +542,25 @@ def parse_wav(path: Path, *, label_encoding: str | None = None) -> WavDocument:
                         fh.seek(payload_offset + 4)
                         adtl_payloads.append(list_type + fh.read(eff_size - 4))
 
-            chunks.append(
-                ChunkSpan(
-                    chunk_id=cid,
-                    declared_size=declared_size,
-                    effective_size=eff_size,
-                    payload_offset=payload_offset,
-                    list_type=list_type,
-                )
-            )
-
-            next_pos = payload_offset + eff_size
+            pad = b""
             if eff_size & 1:
-                if next_pos < parse_limit:
-                    # Detect missing pad byte after an odd-length top-level chunk if and only if
-                    # skipping no pad byte yields a valid header chain to parse_limit while skipping
-                    # 1 byte does not.
-                    no_pad_ok = _chain_reaches_end(
-                        fh, next_pos, parse_limit, form, ds64_data_size, ds64_map
-                    )
-                    with_pad_ok = _chain_reaches_end(
-                        fh, next_pos + 1, parse_limit, form, ds64_data_size, ds64_map
-                    )
-                    if no_pad_ok and not with_pad_ok:
-                        warnings.append(
-                            f"Chunk {cid!r} (odd size {eff_size}) missing pad byte before next chunk"
-                        )
-                    else:
-                        next_pos += 1
+                if _pad_present(fh, end, parse_limit, sizes):
+                    fh.seek(end)
+                    pad = fh.read(1)
+                elif repair:
+                    warnings.append(f"Restoring missing pad after {cid!r}")
                 else:
-                    warnings.append(f"Chunk {cid!r} (odd size {eff_size}) missing trailing pad byte")
-            pos = next_pos
+                    raise MalformedFileError(f"Missing pad after {cid!r}. Run repair")
+            chunks.append(ChunkSpan(cid, declared_size, eff_size, payload_offset, list_type, pad))
+            pos = end + len(pad)
 
+        if parse_limit < file_size:
+            trailing_offset = parse_limit
+            trailing_size = file_size - parse_limit
+            warnings.append(f"Preserving {trailing_size} trailing byte(s) outside the container")
+
+    if any(q for cid, q in sizes.items() if cid != b"data"):
+        raise MalformedFileError("Unused ds64 table entries")
     if form == b"RF64" and ds64_data_size is None:
         raise MalformedFileError(f"RF64 file missing required `ds64` chunk: {path}")
     if not have_fmt:
@@ -1034,7 +907,7 @@ def write_wav_streaming(
         if item[0] == "copy":
             span: ChunkSpan = item[1]
             body_without_ds64 += _chunk_disk_size(span.effective_size)
-            if span.chunk_id != b"data" and span.effective_size >= RIFF_MAX_SIZE:
+            if span.chunk_id != b"data" and span.declared_size == RIFF_MAX_SIZE:
                 large_extra_entries.append((span.chunk_id, span.effective_size))
         else:
             _, cid, payload = item
@@ -1097,23 +970,10 @@ def write_wav_streaming(
             for item in plan:
                 if item[0] == "copy":
                     span = item[1]
-                    header_size = (
-                        RIFF_MAX_SIZE
-                        if use_rf64
-                        and (
-                            span.chunk_id == b"data"
-                            and (
-                                (target_doc.format == "RF64" and span.declared_size == RIFF_MAX_SIZE)
-                                or span.effective_size >= RIFF_MAX_SIZE
-                            )
-                            or (span.chunk_id != b"data" and span.effective_size >= RIFF_MAX_SIZE)
-                        )
-                        else span.effective_size
-                    )
-                    dst.write(struct.pack("<4sI", span.chunk_id, header_size))
+                    dst.write(struct.pack("<4sI", span.chunk_id, span.declared_size))
                     _stream_copy(src, dst, span.payload_offset, span.effective_size)
                     if span.effective_size & 1:
-                        dst.write(b"\x00")
+                        dst.write(span.pad or b"\x00")
                 else:
                     _, cid, payload = item
                     dst.write(struct.pack("<4sI", cid, len(payload)))

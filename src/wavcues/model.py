@@ -201,6 +201,7 @@ class ChunkSpan:
     effective_size: int
     payload_offset: int
     list_type: bytes | None = None
+    pad: bytes = b""
 
     @property
     def key(self) -> str:

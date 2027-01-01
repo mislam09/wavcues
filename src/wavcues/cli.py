@@ -414,7 +414,7 @@ def _cmd_repair(args: argparse.Namespace) -> int:
     enc = _validate_encoding(args.label_encoding)
     inp = Path(args.input)
     out_path = _resolve_output_wav(args, inp, [inp])
-    doc = parse_wav(inp, label_encoding=enc)
+    doc = parse_wav(inp, label_encoding=enc, repair=True)
     final_markers = deduplicate_and_sort_markers(doc.markers)
     write_wav_streaming(
         doc,
