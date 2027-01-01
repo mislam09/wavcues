@@ -25,7 +25,13 @@ jobs:
         run: python -m pip install --upgrade pip && pip install . pytest wavinfo==4.0.2
       - name: Run contract tests
         run: pytest -v
-      - name: Smoke test zipapp build
+      - name: Smoke test zipapp build and failing exit code
+        shell: bash
         run: |
-          python -m zipapp src -o wavcues.pyz -m "wavcues.cli:main"
-          python wavcues.pyz list tests/fixtures/marked.wav --json
+          python -m zipapp src -o wavcues.pyz -m "wavcues.cli:run"
+          python wavcues.pyz list tests/fixtures/marked.wav --json > /dev/null
+          set +e
+          python wavcues.pyz list nonexistent-file.wav > /dev/null 2>&1
+          rc=$?
+          set -e
+          test "$rc" -eq 3
