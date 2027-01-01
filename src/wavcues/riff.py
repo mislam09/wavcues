@@ -32,6 +32,7 @@ from .model import (
 STREAM_BLOCK_SIZE = 4 * 1024 * 1024  # 4 MiB streaming buffer
 RIFF_MAX_SIZE = 0xFFFFFFFF
 MAX_CHUNKS = 100_000
+MAX_ADTL_BYTES = 64 * 1024 * 1024
 _KNOWN_ADTL_SUBCHUNKS = {b"labl", b"note", b"ltxt", b"file"}
 _TEXT_ADTL_SUBCHUNKS = {b"labl", b"note", b"ltxt"}
 
@@ -172,15 +173,15 @@ def _parse_adtl_subchunks(
     payload: bytes,
     warnings: list[str],
     label_encoding: str | None = None,
-) -> list[tuple[bytes, int | None, bytes, str | None, LtxtEntry | None]]:
+) -> list[tuple[bytes, int | None, bytes, str | None, LtxtEntry | None, bytes]]:
     """Parse all subchunks inside a LIST/adtl payload (including leading b'adtl').
 
     Returns a list of tuples:
-      (subchunk_id, cue_id_or_None, raw_payload_bytes, decoded_text_or_None, ltxt_entry_or_None)
+      (subchunk_id, cue_id_or_None, raw_payload_bytes, decoded_text_or_None, ltxt_entry_or_None, pad)
     Every subchunk is kept so secondary labl/note/ltxt, `file`, unknown subchunks,
     and orphan subchunks are never silently dropped.
     """
-    items: list[tuple[bytes, int | None, bytes, str | None, LtxtEntry | None]] = []
+    items: list[tuple[bytes, int | None, bytes, str | None, LtxtEntry | None, bytes]] = []
     pos = 4
     stream = io.BytesIO(payload)
     total = len(payload)
@@ -201,6 +202,14 @@ def _parse_adtl_subchunks(
                 f"exceeding LIST payload ({total} bytes)"
             )
         data = payload[start:end]
+        pos = end
+        if scsize & 1:
+            if _pad_present(stream, end, total, {}):
+                pos += 1
+            else:
+                warnings.append(f"LIST/adtl subchunk {scid!r} missing pad byte")
+
+        pad = payload[end:pos] or b"\x00"
 
         if scid == b"labl" and len(data) >= 4:
             cue_id = struct.unpack_from("<I", data, 0)[0]
@@ -208,14 +217,14 @@ def _parse_adtl_subchunks(
             text = decode_display_bytes(
                 raw_text, f"labl[{cue_id}]", label_encoding=label_encoding, warnings=warnings
             )
-            items.append((scid, cue_id, data, text, None))
+            items.append((scid, cue_id, data, text, None, pad))
         elif scid == b"note" and len(data) >= 4:
             cue_id = struct.unpack_from("<I", data, 0)[0]
             raw_text = _extract_raw_cstr(data[4:], f"note[{cue_id}]", warnings)
             text = decode_display_bytes(
                 raw_text, f"note[{cue_id}]", label_encoding=label_encoding, warnings=warnings
             )
-            items.append((scid, cue_id, data, text, None))
+            items.append((scid, cue_id, data, text, None, pad))
         elif scid == b"ltxt" and len(data) >= 20:
             cue_id, length, purpose, country, language, dialect, codepage = struct.unpack_from(
                 "<II4sHHHH", data, 0
@@ -246,19 +255,12 @@ def _parse_adtl_subchunks(
                 text=text,
                 text_raw=raw_text if len(data) > 20 else None,
             )
-            items.append((scid, cue_id, data, text, entry))
+            items.append((scid, cue_id, data, text, entry, pad))
         else:
             cue_id = struct.unpack_from("<I", data, 0)[0] if scid == b"file" and len(data) >= 4 else None
             if scid in _TEXT_ADTL_SUBCHUNKS:
                 raise MalformedFileError(f"LIST/adtl subchunk {scid!r} is too short ({len(data)} bytes)")
-            items.append((scid, cue_id, data, None, None))
-
-        pos = end
-        if scsize & 1:
-            if _pad_present(stream, end, total, {}):
-                pos += 1
-            else:
-                warnings.append(f"LIST/adtl subchunk {scid!r} missing pad byte")
+            items.append((scid, cue_id, data, None, None, pad))
 
     return items
 
@@ -279,10 +281,10 @@ def _attach_adtl(
     lbl_queues: dict[int, deque[tuple[bytes, str]]] = defaultdict(deque)
     note_queues: dict[int, deque[tuple[bytes, str]]] = defaultdict(deque)
     ltxt_queues: dict[int, deque[LtxtEntry]] = defaultdict(deque)
-    other_items: list[tuple[bytes, int | None, bytes]] = []
+    other_items: list[AdtlSubchunk] = []
 
     for payload in adtl_payloads:
-        for scid, cue_id, raw_data, text, ltxt_entry in _parse_adtl_subchunks(
+        for scid, cue_id, raw_data, text, ltxt_entry, pad in _parse_adtl_subchunks(
             payload, warnings, label_encoding=label_encoding
         ):
             if scid == b"labl" and cue_id is not None and text is not None:
@@ -292,7 +294,7 @@ def _attach_adtl(
             elif scid == b"ltxt" and cue_id is not None and ltxt_entry is not None:
                 ltxt_queues[cue_id].append(ltxt_entry)
             else:
-                other_items.append((scid, cue_id, raw_data))
+                other_items.append(AdtlSubchunk(scid, cue_id, raw_data, pad))
 
     for m in markers:
         if lbl_queues.get(m.id):
@@ -352,8 +354,8 @@ def _attach_adtl(
                 orphans.append(sc)
 
     # Attach `file` and unknown subchunks to matching marker when cue_id matches; else orphan.
-    for scid, cue_id, raw_data in other_items:
-        sc = AdtlSubchunk(scid, cue_id, raw_data)
+    for sc in other_items:
+        cue_id = sc.cue_id
         if cue_id is not None and by_id.get(cue_id):
             by_id[cue_id][0].extra_subchunks.append(sc)
         else:
@@ -382,6 +384,7 @@ def parse_wav(
     warnings: list[str] = []
     chunks: list[ChunkSpan] = []
     adtl_payloads: list[bytes] = []
+    adtl_bytes = 0
     raw_cues: list[tuple[int, int, str, int, int, int]] = []
     bext: BextInfo | None = None
 
@@ -531,6 +534,8 @@ def parse_wav(
                 if eff_size > 64 * 1024 * 1024:
                     raise MalformedFileError(f"`cue ` chunk unexpectedly large ({eff_size} bytes)")
                 raw_cues.extend(_parse_cue_chunk(fh.read(eff_size), warnings))
+                if len(raw_cues) > MAX_CHUNKS:
+                    raise MalformedFileError("Too many cue points")
 
             elif cid == b"LIST":
                 if eff_size < 4:
@@ -538,7 +543,8 @@ def parse_wav(
                 else:
                     list_type = fh.read(4)
                     if list_type == b"adtl":
-                        if eff_size > 64 * 1024 * 1024:
+                        adtl_bytes += eff_size
+                        if adtl_bytes > MAX_ADTL_BYTES:
                             raise MalformedFileError(
                                 f"LIST/adtl chunk unexpectedly large ({eff_size} bytes)"
                             )
@@ -681,10 +687,10 @@ def _pack_fourcc(text: str, default: bytes = b"    ") -> bytes:
     return raw.ljust(4, b" ") if raw else default
 
 
-def _pack_subchunk(cid: bytes, payload: bytes) -> bytes:
+def _pack_subchunk(cid: bytes, payload: bytes, pad: bytes = b"\x00") -> bytes:
     out = struct.pack("<4sI", cid, len(payload)) + payload
     if len(payload) & 1:
-        out += b"\x00"
+        out += pad
     return out
 
 
@@ -757,14 +763,16 @@ def build_adtl_payload(
             subchunks.append(_pack_subchunk(b"ltxt", hdr + text_bytes))
 
         for extra in m.extra_subchunks:
-            subchunks.append(_pack_subchunk(extra.chunk_id, extra.payload))
+            subchunks.append(_pack_subchunk(extra.chunk_id, extra.payload, extra.pad))
 
     if orphan_subchunks:
         for orphan in orphan_subchunks:
-            subchunks.append(_pack_subchunk(orphan.chunk_id, orphan.payload))
+            subchunks.append(_pack_subchunk(orphan.chunk_id, orphan.payload, orphan.pad))
 
     if not subchunks:
         return None
+    if len(subchunks) > MAX_CHUNKS or 4 + sum(map(len, subchunks)) > MAX_ADTL_BYTES:
+        raise MalformedFileError("Combined adtl metadata exceeds supported limits")
     return b"adtl" + b"".join(subchunks)
 
 
@@ -843,6 +851,8 @@ def write_wav_streaming(
     """
     if target_doc.have_plst:
         raise MalformedFileError("Playlist WAVs support list only")
+    if len(markers) > MAX_CHUNKS:
+        raise MalformedFileError("Too many output cue points")
     cue_payload = build_cue_payload(markers) if markers else None
     adtl_payload = build_adtl_payload(markers, orphan_subchunks=orphan_subchunks)
 
@@ -897,6 +907,9 @@ def write_wav_streaming(
         or bool(large_extra_entries)
     )
 
+    if len(plan) + int(use_rf64) > MAX_CHUNKS:
+        raise MalformedFileError("Too many output chunks")
+
     target_mode: int | None = None
     if overwrite and out_path.exists():
         try:
@@ -915,7 +928,7 @@ def write_wav_streaming(
     tmp_path = Path(tmp_name)
     ACTIVE_TEMP_FILES.add(tmp_path)
     try:
-        with target_doc.path.open("rb") as src, os.fdopen(fd, "wb") as dst:
+        with os.fdopen(fd, "wb") as dst, target_doc.path.open("rb") as src:
             if use_rf64:
                 ds64_payload_len = 28 + len(large_extra_entries) * 12
                 riff_size_64 = body_without_ds64 + _chunk_disk_size(ds64_payload_len)

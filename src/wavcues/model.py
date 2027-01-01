@@ -98,6 +98,7 @@ class AdtlSubchunk:
     chunk_id: bytes
     cue_id: int | None
     payload: bytes
+    pad: bytes = b"\x00"
 
 
 @dataclass
