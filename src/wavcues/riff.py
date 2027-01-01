@@ -13,6 +13,7 @@ import stat
 import struct
 import tempfile
 from collections import defaultdict, deque
+from dataclasses import replace
 from pathlib import Path
 from typing import BinaryIO
 
@@ -336,12 +337,12 @@ def _attach_adtl(
             hdr = struct.pack(
                 "<II4sHHHH",
                 cue_id,
-                le.length & 0xFFFFFFFF,
+                _uint(le.length),
                 purpose,
-                le.country & 0xFFFF,
-                le.language & 0xFFFF,
-                le.dialect & 0xFFFF,
-                le.codepage & 0xFFFF,
+                _uint(le.country, 16),
+                _uint(le.language, 16),
+                _uint(le.dialect, 16),
+                _uint(le.codepage, 16),
             )
             txt_b = (le.text_raw + b"\x00") if le.text_raw is not None else b""
             sc = AdtlSubchunk(b"ltxt", cue_id, hdr + txt_b)
@@ -359,7 +360,9 @@ def _attach_adtl(
             orphans.append(sc)
 
     if orphans:
-        orphan_desc = sorted({(sc.chunk_id.decode("ascii", errors="replace"), sc.cue_id) for sc in orphans})
+        orphan_desc = sorted({
+            (sc.chunk_id.decode("ascii"), str(sc.cue_id)) for sc in orphans
+        })
         warnings.append(f"Orphan or unattached LIST/adtl subchunks: {orphan_desc}")
     return orphans
 
@@ -584,19 +587,14 @@ def parse_wav(
     # Resolve cue point positions: use dwSampleOffset for `data` cues when no `plst` chunk exists.
     markers: list[Marker] = []
     for cue_id, position, fcc, chunk_start, block_start, sample_offset in raw_cues:
+        frame = position
         if fcc == "data" and not have_plst:
-            if position != 0 and sample_offset != 0 and position != sample_offset:
+            frame = sample_offset
+            if position and position != sample_offset:
                 warnings.append(
                     f"cue[{cue_id}] dwPosition ({position}) disagrees with dwSampleOffset "
-                    f"({sample_offset}); using dwSampleOffset"
+                    f"({sample_offset}). Using dwSampleOffset"
                 )
-                frame = sample_offset
-            elif sample_offset != 0:
-                frame = sample_offset
-            else:
-                frame = position
-        else:
-            frame = position
         markers.append(
             Marker(
                 id=cue_id,
@@ -604,7 +602,8 @@ def parse_wav(
                 fcc_chunk=fcc,
                 chunk_start=chunk_start,
                 block_start=block_start,
-                sample_offset=frame,
+                sample_offset=sample_offset,
+                position=position,
             )
         )
 
@@ -645,59 +644,34 @@ def parse_wav(
     )
 
 
-def deduplicate_and_sort_markers(markers: list[Marker]) -> list[Marker]:
-    """Deterministically deduplicate cue IDs (preserving ID 0) and stably sort by frame."""
-    used: set[int] = set()
+def deduplicate_and_sort_markers(
+    markers: list[Marker], orphans: list[AdtlSubchunk] | None = None
+) -> list[Marker]:
+    """Reserve all original IDs before allocating replacements for collisions."""
+    used = {sc.cue_id for sc in orphans or () if sc.cue_id is not None}
+    reserved = used | {m.id for m in markers}
     next_id = 1
-    out: list[Marker] = []
-    for m in markers:
-        old_id = m.id
-        cid = m.id
-        if cid in used or cid < 0:
-            while next_id in used:
+    out = []
+    for marker in markers:
+        if marker.id in used:
+            while next_id in reserved:
                 next_id += 1
-            cid = next_id
-        used.add(cid)
+            reserved.add(next_id)
+            extras = [
+                replace(sc, cue_id=next_id, payload=struct.pack("<I", next_id) + sc.payload[4:])
+                if sc.cue_id == marker.id else sc
+                for sc in marker.extra_subchunks
+            ]
+            marker = replace(marker, id=next_id, extra_subchunks=extras)
+        used.add(marker.id)
+        out.append(marker)
+    return sorted(out, key=lambda marker: marker.frame)
 
-        new_extras: list[AdtlSubchunk] = []
-        for sc in m.extra_subchunks:
-            if cid != old_id and sc.cue_id == old_id and len(sc.payload) >= 4:
-                new_payload = struct.pack("<I", cid & 0xFFFFFFFF) + sc.payload[4:]
-                new_extras.append(AdtlSubchunk(sc.chunk_id, cid, new_payload))
-            else:
-                new_extras.append(sc)
 
-        new_ltxt = None
-        if m.ltxt is not None:
-            new_ltxt = LtxtEntry(
-                length=m.ltxt.length,
-                purpose=m.ltxt.purpose,
-                country=m.ltxt.country,
-                language=m.ltxt.language,
-                dialect=m.ltxt.dialect,
-                codepage=m.ltxt.codepage,
-                text=m.ltxt.text,
-                text_raw=m.ltxt.text_raw,
-            )
-
-        out.append(
-            Marker(
-                id=cid,
-                frame=m.frame,
-                fcc_chunk=m.fcc_chunk,
-                chunk_start=m.chunk_start,
-                block_start=m.block_start,
-                sample_offset=m.frame,
-                labl=m.labl,
-                note=m.note,
-                ltxt=new_ltxt,
-                labl_raw=m.labl_raw,
-                note_raw=m.note_raw,
-                extra_subchunks=new_extras,
-            )
-        )
-    out.sort(key=lambda item: item.frame)
-    return out
+def _uint(value: int, bits: int = 32) -> int:
+    if not 0 <= value < (1 << bits):
+        raise MalformedFileError(f"Value {value} does not fit an unsigned {bits}-bit field")
+    return value
 
 
 def _pack_fourcc(text: str, default: bytes = b"    ") -> bytes:
@@ -713,20 +687,20 @@ def _pack_subchunk(cid: bytes, payload: bytes) -> bytes:
 
 
 def build_cue_payload(markers: list[Marker]) -> bytes:
-    """Serialize `cue ` chunk payload, always setting both dwPosition and dwSampleOffset."""
+    """Keep raw fields for untransformed cues."""
     parts = [struct.pack("<I", len(markers))]
     for m in markers:
         fcc = _pack_fourcc(m.fcc_chunk, b"data")
-        frame_u32 = m.frame & 0xFFFFFFFF
+        position = m.frame if m.position is None else m.position
         parts.append(
             struct.pack(
                 "<II4sIII",
-                m.id & 0xFFFFFFFF,
-                frame_u32,
+                _uint(m.id),
+                _uint(position),
                 fcc,
-                m.chunk_start & 0xFFFFFFFF,
-                m.block_start & 0xFFFFFFFF,
-                frame_u32,
+                _uint(m.chunk_start),
+                _uint(m.block_start),
+                _uint(m.effective_sample_offset()),
             )
         )
     return b"".join(parts)
@@ -739,7 +713,7 @@ def build_adtl_payload(
     """Serialize `LIST/adtl` chunk payload preserving raw bytes and extra/orphan subchunks."""
     subchunks: list[bytes] = []
     for m in markers:
-        cid = m.id & 0xFFFFFFFF
+        cid = _uint(m.id)
         if m.labl_raw is not None:
             subchunks.append(_pack_subchunk(b"labl", struct.pack("<I", cid) + m.labl_raw + b"\x00"))
         elif m.labl is not None:
@@ -759,12 +733,12 @@ def build_adtl_payload(
             hdr = struct.pack(
                 "<II4sHHHH",
                 cid,
-                m.ltxt.length & 0xFFFFFFFF,
+                _uint(m.ltxt.length),
                 purpose,
-                m.ltxt.country & 0xFFFF,
-                m.ltxt.language & 0xFFFF,
-                m.ltxt.dialect & 0xFFFF,
-                m.ltxt.codepage & 0xFFFF,
+                _uint(m.ltxt.country, 16),
+                _uint(m.ltxt.language, 16),
+                _uint(m.ltxt.dialect, 16),
+                _uint(m.ltxt.codepage, 16),
             )
             if m.ltxt.text_raw is not None:
                 text_bytes = (m.ltxt.text_raw + b"\x00") if m.ltxt.text_raw else b""
@@ -866,6 +840,8 @@ def write_wav_streaming(
 
     Preserves existing file mode when overwriting, or applies process umask for new files.
     """
+    if target_doc.have_plst:
+        raise MalformedFileError("Playlist WAVs support list only")
     cue_payload = build_cue_payload(markers) if markers else None
     adtl_payload = build_adtl_payload(markers, orphan_subchunks=orphan_subchunks)
 

@@ -139,6 +139,7 @@ class Marker:
     chunk_start: int = 0
     block_start: int = 0
     sample_offset: int | None = None
+    position: int | None = None
     labl: str | None = None
     note: str | None = None
     ltxt: LtxtEntry | None = None
@@ -161,6 +162,7 @@ class Marker:
         return {
             "id": self.id,
             "frame": self.frame,
+            "position": self.frame if self.position is None else self.position,
             "time_seconds": round(self.frame / sample_rate, 9) if sample_rate > 0 else 0.0,
             "fcc_chunk": self.fcc_chunk,
             "chunk_start": self.chunk_start,

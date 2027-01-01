@@ -9,8 +9,10 @@ import math
 import os
 import signal
 import stat
+import struct
 import sys
 import tempfile
+from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
 
@@ -35,7 +37,7 @@ from .formats import (
     import_reaper_csv,
     parse_fps,
 )
-from .model import LtxtEntry, Marker, WavDocument
+from .model import Marker, WavDocument
 from .riff import (
     ACTIVE_TEMP_FILES,
     cleanup_active_temp_files,
@@ -178,51 +180,54 @@ def _emit_summary(
     )
 
 
-def _apply_bounds(
-    markers: list[Marker], max_frame: int, clamp: bool
+def _transform_markers(
+    markers: list[Marker], max_frame: int, clamp: bool, *,
+    scale: Fraction = Fraction(1), offset: int = 0, copying: bool = False,
 ) -> list[Marker]:
-    out: list[Marker] = []
-    for m in markers:
-        new_frame = m.frame
-        new_ltxt = m.ltxt
-        end_frame = new_frame + (new_ltxt.length if new_ltxt is not None else 0)
-        if new_frame < 0 or new_frame > max_frame or end_frame > max_frame:
-            if not clamp:
-                raise SafetyRefusalError(
-                    f"Marker {m.id} ({m.labl or ''}) out of bounds: "
-                    f"frame={new_frame}, end={end_frame}, target frame_count={max_frame}; "
-                    f"pass --clamp to clamp within target bounds"
-                )
-            new_frame = max(0, min(new_frame, max_frame))
-            if new_ltxt is not None:
-                clamped_end = max(new_frame, min(end_frame, max_frame))
-                new_ltxt = LtxtEntry(
-                    length=clamped_end - new_frame,
-                    purpose=new_ltxt.purpose,
-                    country=new_ltxt.country,
-                    language=new_ltxt.language,
-                    dialect=new_ltxt.dialect,
-                    codepage=new_ltxt.codepage,
-                    text=new_ltxt.text,
-                    text_raw=new_ltxt.text_raw,
-                )
-        out.append(
-            Marker(
-                id=m.id,
-                frame=new_frame,
-                fcc_chunk=m.fcc_chunk,
-                chunk_start=m.chunk_start,
-                block_start=m.block_start,
-                sample_offset=new_frame,
-                labl=m.labl,
-                note=m.note,
-                ltxt=new_ltxt,
-                labl_raw=m.labl_raw,
-                note_raw=m.note_raw,
-                extra_subchunks=list(m.extra_subchunks),
+    """Transform every region by its absolute endpoints, including secondary ltxt."""
+    def transform(frame: int) -> int:
+        return round(frame * scale) + offset
+
+    def bounded(frame: int, cue_id: int) -> int:
+        if frame > 0xFFFFFFFF:
+            raise MalformedFileError(f"Marker {cue_id} exceeds the 32-bit RIFF limit")
+        if 0 <= frame <= max_frame:
+            return frame
+        if not clamp:
+            raise SafetyRefusalError(
+                f"Marker {cue_id} out of bounds at {frame} (target has {max_frame} frames). "
+                "Pass --clamp to clip to the audio"
             )
-        )
+        return min(max(frame, 0), max_frame)
+
+    out = []
+    for m in markers:
+        start = bounded(transform(m.frame), m.id)
+
+        def length_after_transform(length: int) -> int:
+            return bounded(transform(m.frame + length), m.id) - start
+
+        region = m.ltxt
+        if region is not None:
+            region = replace(region, length=length_after_transform(region.length))
+        extras = []
+        for sc in m.extra_subchunks:
+            if sc.chunk_id == b"ltxt":
+                length = struct.unpack_from("<I", sc.payload, 4)[0]
+                new_length = struct.pack("<I", length_after_transform(length))
+                sc = replace(sc, payload=sc.payload[:4] + new_length + sc.payload[8:])
+            extras.append(sc)
+        if copying:
+            if m.fcc_chunk != "data" or m.block_start or m.chunk_start:
+                raise MalformedFileError("Cannot rescale a non-linear cue address")
+            m = replace(m, position=None)
+        out.append(replace(m, frame=start, sample_offset=start, ltxt=region, extra_subchunks=extras))
     return out
+
+
+def _require_linear(doc: WavDocument) -> None:
+    if doc.have_plst:
+        raise MalformedFileError("Playlist WAVs support list only")
 
 
 def _cmd_list(args: argparse.Namespace) -> int:
@@ -239,6 +244,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
     enc = _validate_encoding(args.label_encoding)
     inp = Path(args.input)
     doc = parse_wav(inp, label_encoding=enc)
+    _require_linear(doc)
     fmt = args.to
     if fmt == "audacity":
         out_text = export_audacity(doc)
@@ -270,6 +276,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
     markers_path = Path(args.markers)
     out_path = _resolve_output_wav(args, inp, [inp, markers_path])
     doc = parse_wav(inp)
+    _require_linear(doc)
     if not markers_path.exists():
         raise UsageError(f"Markers file not found: {markers_path}")
     try:
@@ -296,7 +303,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
             f"Import source {markers_path} contains 0 markers; pass --allow-empty to clear markers"
         )
 
-    incoming = _apply_bounds(incoming, doc.frame_count, clamp=args.clamp)
+    incoming = _transform_markers(incoming, doc.frame_count, args.clamp)
     if args.merge:
         replaced = 0
         dropped = 0
@@ -308,7 +315,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
         orphans = []
         combined = incoming
 
-    final_markers = deduplicate_and_sort_markers(combined)
+    final_markers = deduplicate_and_sort_markers(combined, orphans)
     write_wav_streaming(
         doc,
         final_markers,
@@ -334,6 +341,8 @@ def _cmd_copy(args: argparse.Namespace) -> int:
     src_doc = parse_wav(src_path, label_encoding=enc)
     tgt_doc = parse_wav(tgt_path, label_encoding=enc)
 
+    _require_linear(src_doc)
+    _require_linear(tgt_doc)
     if not src_doc.markers and not args.allow_empty:
         raise SafetyRefusalError(
             f"Source file {src_path} contains 0 markers; pass --allow-empty to proceed"
@@ -346,42 +355,10 @@ def _cmd_copy(args: argparse.Namespace) -> int:
     elif args.offset_ms is not None:
         offset_samples = int(round(Fraction(str(args.offset_ms)) * tgt_doc.sample_rate / 1000))
 
-    transformed: list[Marker] = []
-    for m in src_doc.markers:
-        new_frame = int(round(Fraction(m.frame) * scale)) + offset_samples
-        new_ltxt: LtxtEntry | None = None
-        if m.ltxt is not None:
-            # Round region end directly so resamples do not overshoot EOF by 1 sample.
-            new_end = int(round(Fraction(m.frame + m.ltxt.length) * scale)) + offset_samples
-            new_len = max(0, new_end - new_frame)
-            new_ltxt = LtxtEntry(
-                length=new_len,
-                purpose=m.ltxt.purpose,
-                country=m.ltxt.country,
-                language=m.ltxt.language,
-                dialect=m.ltxt.dialect,
-                codepage=m.ltxt.codepage,
-                text=m.ltxt.text,
-                text_raw=m.ltxt.text_raw,
-            )
-        transformed.append(
-            Marker(
-                id=m.id,
-                frame=new_frame,
-                fcc_chunk="data",
-                chunk_start=0,
-                block_start=0,
-                sample_offset=new_frame,
-                labl=m.labl,
-                note=m.note,
-                ltxt=new_ltxt,
-                labl_raw=m.labl_raw,
-                note_raw=m.note_raw,
-                extra_subchunks=list(m.extra_subchunks),
-            )
-        )
-
-    transformed = _apply_bounds(transformed, tgt_doc.frame_count, clamp=args.clamp)
+    transformed = _transform_markers(
+        src_doc.markers, tgt_doc.frame_count, args.clamp,
+        scale=scale, offset=offset_samples, copying=True,
+    )
 
     if args.merge:
         replaced = 0
@@ -396,7 +373,7 @@ def _cmd_copy(args: argparse.Namespace) -> int:
         orphans = list(src_doc.orphan_subchunks)
         combined = transformed
 
-    final_markers = deduplicate_and_sort_markers(combined)
+    final_markers = deduplicate_and_sort_markers(combined, orphans)
     write_wav_streaming(
         tgt_doc,
         final_markers,
@@ -415,7 +392,7 @@ def _cmd_repair(args: argparse.Namespace) -> int:
     inp = Path(args.input)
     out_path = _resolve_output_wav(args, inp, [inp])
     doc = parse_wav(inp, label_encoding=enc, repair=True)
-    final_markers = deduplicate_and_sort_markers(doc.markers)
+    final_markers = deduplicate_and_sort_markers(doc.markers, doc.orphan_subchunks)
     write_wav_streaming(
         doc,
         final_markers,
