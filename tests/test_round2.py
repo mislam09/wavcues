@@ -34,7 +34,7 @@ def run_cli(*args: str, env_extra: dict[str, str] | None = None) -> subprocess.C
     return subprocess.run(
         [sys.executable, "-m", "wavcues", *args],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         env=env,
     )
 
@@ -110,15 +110,15 @@ def test_p1_zipapp_propagates_exit_codes(tmp_path: Path) -> None:
     src_dir = Path(__file__).resolve().parent.parent / "src"
     zipapp.create_archive(str(src_dir), str(pyz), main="wavcues.cli:run")
 
-    p_missing = subprocess.run([sys.executable, str(pyz), "list", str(tmp_path / "missing.wav")], capture_output=True, text=True)
+    p_missing = subprocess.run([sys.executable, str(pyz), "list", str(tmp_path / "missing.wav")], capture_output=True, encoding="utf-8")
     assert p_missing.returncode == 3
 
     inp = tmp_path / "m.wav"
     shutil.copy2(MARKED, inp)
-    p_refuse = subprocess.run([sys.executable, str(pyz), "repair", str(inp), "-o", str(inp)], capture_output=True, text=True)
+    p_refuse = subprocess.run([sys.executable, str(pyz), "repair", str(inp), "-o", str(inp)], capture_output=True, encoding="utf-8")
     assert p_refuse.returncode == 4
 
-    p_fps = subprocess.run([sys.executable, str(pyz), "export", str(inp), "--to", "edl"], capture_output=True, text=True)
+    p_fps = subprocess.run([sys.executable, str(pyz), "export", str(inp), "--to", "edl"], capture_output=True, encoding="utf-8")
     assert p_fps.returncode == 2
 
 

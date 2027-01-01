@@ -54,7 +54,7 @@ def run_cli(*args: str, check: bool = False) -> subprocess.CompletedProcess[str]
     proc = subprocess.run(
         [sys.executable, "-m", "wavcues", *args],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         env=env,
     )
     if check and proc.returncode != 0:
@@ -486,7 +486,7 @@ def test_repair_malformed_fixture(tmp_path: Path) -> None:
             f"const wf = new WaveFile(fs.readFileSync({json.dumps(str(out))}));"
             f"console.log(JSON.stringify(wf.listCuePoints()));"
         )
-        np = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+        np = subprocess.run(["node", "-e", script], capture_output=True, encoding="utf-8", check=True)
         pts = json.loads(np.stdout)
         assert [p["dwPosition"] for p in pts] == [24000, 60000, 72000]
         assert len({p["dwName"] for p in pts}) == 3
