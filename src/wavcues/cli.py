@@ -411,11 +411,9 @@ def build_parser() -> argparse.ArgumentParser:
         prog="wavcues",
         description=(
             "Read, write, convert, repair, and re-attach WAV cue markers and regions. "
-            "repair fixes deterministic framing issues (odd-length pad bytes when the next "
-            "chunk chain validates to EOF, truncated LIST/adtl sizes when unambiguously "
-            "recoverable, missing NUL terminators, duplicate cue IDs, unsorted frames, and "
-            "RIFF/RF64/LIST declared sizes) while preserving raw text bytes unless "
-            "--label-encoding is passed."
+            "Repair restores unambiguous pads, text terminators, cue order, IDs "
+            "and container sizes. Ambiguous LIST boundaries are refused. "
+            "Playlist files support list only."
         ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -491,7 +489,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_copy.add_argument("--normalize-chunks", action="store_true", help="Reorder chunks canonically")
     p_copy.set_defaults(func=_cmd_copy)
 
-    p_rep = sub.add_parser("repair", help="Deterministically normalize cue/LIST-adtl framing and sizes")
+    p_rep = sub.add_parser("repair", help="Repair unambiguous padding, cue metadata and container sizes")
     p_rep.add_argument("input", help="Input WAV or RF64 file")
     p_rep.add_argument("-o", "--output", help="Output WAV file path")
     p_rep.add_argument("--in-place", action="store_true", help="Atomically overwrite the input WAV (writes through symlinks)")

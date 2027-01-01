@@ -5,12 +5,11 @@ import locale
 import os
 import struct
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
 
-from riff_walker import walk_riff, walk_subchunks
+from riff_walker import walk_subchunks
 from test_contract import CLEAN, MARKED, run_cli
 from test_round2 import run_cli as run_again
 
