@@ -60,13 +60,16 @@ export PATH="$HOME/.local/bin:$PATH"
 # python3 -m venv .venv && . .venv/bin/activate && pip install .
 ```
 
-Run without installing using the single-file zipapp artifact (`wavcues.pyz`, built from a checkout with `python3 build_zipapp.py wavcues.pyz`):
+Each [release](https://github.com/mislam09/wavcues/releases/latest) has a single-file `wavcues.pyz`, a wheel, a source archive and `SHA256SUMS.txt`. The `.pyz` runs without installing:
 
 ```sh
+curl -fLO https://github.com/mislam09/wavcues/releases/latest/download/wavcues.pyz
 python3 wavcues.pyz list marked.wav
 ```
 
-After release, `uvx` can run it directly from GitHub (not yet smoke-tested against the published URL):
+Install a downloaded wheel with `uv tool install ./wavcues-VERSION-py3-none-any.whl` or `pipx install`. To build the `.pyz` from a checkout, run `python3 build_zipapp.py wavcues.pyz`.
+
+`uvx` can run it directly from GitHub:
 
 ```sh
 uvx --from git+https://github.com/mislam09/wavcues wavcues list marked.wav
@@ -114,12 +117,12 @@ Common workflows:
   wavcues import clean.wav --from reaper-csv samples.csv --csv-times samples -o from-samples.wav
   ```
 - `--replace` (the default) replaces the target's entire cue and adtl metadata, including secondary entries and orphans. `--merge` keeps both sets, reserving orphan IDs before renumbering collisions. The summary counts replaced markers and dropped extra subchunks separately. Copy scales and clips each associated region by both endpoints.
-- Text exports are interchange formats. The wavcues CSV represents primary fields, including label, note, region text and codepage. It omits secondary entries, orphans and raw byte encodings. It uses frame as the sample offset and cannot represent independent playlist positions. Import rejects conflicting offsets or unencodable region text. Use `copy` to retain the original label bytes. For legacy text export, supply `--label-encoding` as a fallback after UTF-8. Otherwise undecodable bytes appear as literal escapes.
+- Text exports are interchange formats. The wavcues CSV represents primary fields, including label, note, region text and codepage. It omits secondary entries, orphans and raw byte encodings. It uses frame as the sample offset and cannot represent independent playlist positions. Import rejects conflicting offsets or unencodable region text. Use `copy` to retain the original label bytes. For legacy text export, supply `--label-encoding` as a fallback after UTF-8. Otherwise undecodable bytes appear as literal escapes, with a warning on stderr. Listed and exported text ends at its first NUL, so padding after a label is not shown.
 - Repair deterministic framing issues:
   ```sh
   wavcues repair malformed.wav -o fixed.wav
   ```
-  `repair` can restore a missing odd-byte pad when the following chunk chain establishes the boundary. It adds missing text terminators, deduplicates IDs, sorts cues and rebuilds marker chunk sizes. It can correct a container size that cuts through an otherwise intact payload or extends past EOF. A complete declared container always wins. A recording cut at an exact chunk boundary can look like an oversized declaration, so inspect the result before replacing the original.
+  `repair` can restore a missing odd-byte pad when the following chunk chain establishes the boundary. It also handles a `LIST/adtl` whose writer never pads, if the entry sizes lead exactly from one standard entry to the next up to the end. Several missing pads between top-level chunks, or a mix of padded and unpadded entries, can still be refused. It adds missing text terminators (so does any write that keeps such a label, for example `--merge`), deduplicates IDs, sorts cues and rebuilds marker chunk sizes. It can correct a container size that cuts through an otherwise intact payload or extends past EOF. A complete declared container always wins. A recording cut at an exact chunk boundary can look like an oversized declaration, so inspect the result before replacing the original.
 
   Ambiguous pads, top-level adtl entries after an adtl list, and malformed nested lengths are refused with exit 3. The tool never extends a LIST into neighboring chunks to recover a possible label. Keep a backup when repairing damaged files.
 
@@ -127,10 +130,16 @@ Common workflows:
 
 - Never overwrites an input file (including hard links and symlinks) unless `--in-place` is passed explicitly.
 - `--in-place` resolves symlinks and writes through to the real file, preserving its existing permission mode.
+- `--in-place` and `--force` put a new file in the old one's place. Extended attributes (Finder tags and comments), ACLs, ownership and creation time are not carried over, and other hard links keep the old content.
 - Refuses to overwrite an existing unrelated `-o` file unless `--force` is passed. New files inherit the process umask.
 - Refuses to copy or import `0` markers unless `--allow-empty` is passed.
 - Refuses out-of-bounds positions on copy and import unless `--clamp` is passed. Negative imported timestamps and positions above 32 bits exit 3, even with clamp. A negative copy offset can be clipped to zero.
-- Writes a temporary file alongside its destination. New outputs use an atomic hard link so a concurrent writer wins safely. On filesystems without hard links, creation fails with exit 1. Explicit replacements use atomic rename. The CLI cleans up on errors and handles SIGINT, SIGTERM and SIGHUP where supported.
+- Writes a temporary file alongside its destination. Explicit replacements use atomic rename. The CLI cleans up on errors and handles SIGINT, SIGTERM and SIGHUP where supported.
+- A new output never replaces a file that appears while `wavcues` is working. That case exits 4 and keeps the other file. The finished temporary file gets its name through the first of these methods that the system and filesystem support:
+  1. A rename that fails if the name is taken (`renamex_np` with `RENAME_EXCL` on macOS, `renameat2` with `RENAME_NOREPLACE` on Linux, the normal rename on Windows). Atomic.
+  2. A hard link. Atomic.
+  3. Exclusive creation of the name, then a copy. macOS needs this on exFAT. It takes twice the space and a second write, and other programs can see the file grow. Errors and handled signals remove the partial file. A crash, power loss, SIGKILL or unplugged drive can leave it, so check the exit code before relying on the output. With `--force`, the output is renamed atomically instead, but any file of that name is replaced.
+- Reads a finished WAV back before giving it its final name. If preserved pad bytes would make it ambiguous, the command exits 3 and writes nothing. `--normalize-chunks` can avoid this by changing the chunk order.
 - Preserves all bytes after a complete declared RIFF or RF64 container, even if they resemble chunks. Copy retains the target’s suffix.
 - Streams audio and trailing bytes in 4 MiB blocks. Tests cover RF64 above 4 GiB and RIFF promotion when metadata crosses the size boundary.
 
@@ -146,7 +155,7 @@ Exit codes:
 
 ## Supported platforms and versions
 
-- Python 3.10+ (tested on macOS arm64 Python 3.13.18 and Linux aarch64 Python 3.10, with CI configured for macOS, Linux and Windows).
+- Python 3.10+ (tested on macOS arm64 Python 3.13.18 and Linux aarch64 Python 3.10, with CI on macOS, Linux and Windows).
 - RIFF/WAVE and RF64 (including `ds64` 64-bit size updates and automatic RIFF-to-RF64 promotion above 4 GiB).
 - PCM, IEEE Float, `WAVE_FORMAT_EXTENSIBLE` (PCM/float), and compressed WAVs that include a `fact` chunk.
 
@@ -154,6 +163,8 @@ Exit codes:
 
 - One data chunk. Chunk IDs must contain four printable ASCII bytes. RF64 requires a leading ds64 with a standard size table. Repeated IDs consume table entries in occurrence order.
 - Up to 100,000 top-level chunks, cue points and entries per adtl list, with 64 MiB of combined adtl payloads. Merged output must fit the same limits.
+- Files with very many odd-sized chunks and printable pad bytes take quadratic time: a crafted 200 KB file with 20,000 such chunks took about 3 seconds to list.
+- Streamed WAVs with unknown sizes (`FFFFFFFF`), such as `ffmpeg -f wav -` writes to a pipe, are refused by every command. Write to a file instead, or rewrite it with `ffmpeg -i streamed.wav -c copy fixed.wav`.
 - WAVs with a playlist (`plst`) support `list` only. JSON reports the original `position` and `sample_offset` independently. Copy requires linear data cues with zero chunk and block starts.
 - Supply REAPER integer units with `--csv-times samples` or `--csv-times seconds`. Decimal timestamps mean seconds. Use ordinary decimals or fractions for rates, up to 1000 fps.
 
@@ -179,7 +190,7 @@ Tested on this repository's synthetic fixture `tests/fixtures/marked.wav` (48 kH
 - `ffmpeg` 9.1 / `ffprobe` 9.1: `ffprobe` reads 3 chapters but drops `tags.title` on chapters 2 and 3 after chapter 1's `note`. `ffmpeg -c copy` to WAV and encoding to FLAC both output 0 chapters. `ffmetadata` output from `wavcues` is read cleanly by `ffmpeg` 9.1 / `ffprobe` 9.1.
 - `wavinfo` 4.0.2: reads all 3 markers (`frame`, `label`, `note`, `length`) and `bext.time_reference` accurately, and confirms the 48 kHz copy and repair outputs. Its range-label reader raises a codec lookup error on the 96 kHz copy, whose region length and text were checked directly in the output bytes. Uses Latin-1/cp1252 by default (`info_encoding="utf-8"` decodes UTF-8 labels cleanly).
 - `wavefile` 11.0.0 (Node 22.23.5): throws `TypeError: Cannot read properties of undefined (reading 'start')` on `marked.wav` and `reordered.wav`; overwrites `labl` with `note` on `non_ascii.wav`; reports empty `cues: []` on `rf64_small.wav`. Writes cue positions into `dwSampleOffset` with `dwPosition=0`, which `wavcues` reads accurately. After `wavcues repair malformed.wav -o fixed.wav`, `wavefile` reads all 3 repaired cue points cleanly with unique IDs and sorted frames.
-- `wavcues` 0.1.0: preserves `data` and all non-cue/non-`LIST/adtl` chunks byte-for-byte (verified by SHA-256 via `tests/riff_walker.py`), keeps `labl`/`note`/`ltxt` strictly separate, preserves raw non-UTF-8 label bytes untouched, handles RF64 >4 GiB in streaming mode, repairs deterministic framing issues, and round-trips Audacity labels, REAPER CSV, wavcues CSV, and `ffmetadata`.
+- `wavcues` 0.1.1: preserves `data` and all non-cue/non-`LIST/adtl` chunks byte-for-byte (verified by SHA-256 via `tests/riff_walker.py`), keeps `labl`/`note`/`ltxt` strictly separate, preserves raw non-UTF-8 label bytes untouched, handles RF64 >4 GiB in streaming mode, repairs deterministic framing issues, and round-trips Audacity labels, REAPER CSV, wavcues CSV, and `ffmetadata`.
 
 Note on DAW/app testing: Audacity, REAPER, and DaVinci Resolve GUI applications were not run locally.
 

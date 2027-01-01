@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wavcues"
-version = "0.1.0"
+version = "0.1.1"
 description = "Read, write, convert, repair, and re-attach markers and regions in RIFF/WAVE and RF64 files."
 readme = "README.md"
 license = "MIT"
