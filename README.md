@@ -10,7 +10,7 @@ You processed a WAV file and the markers are gone:
 wavcues copy original.wav processed.wav -o out.wav
 ```
 
-`wavcues` reads the `cue ` and `LIST/adtl` chunks from `original.wav` (using `dwSampleOffset` for `data` cues when no `plst` chunk is present), rescales sample positions and region ends by `target_sample_rate / source_sample_rate`, streams `processed.wav`'s `data` and unknown chunks byte-for-byte into a temp file, and atomically publishes it at `out.wav`. Each WAV write prints a one-line summary to stderr (`--quiet` suppresses it).
+`wavcues` reads the `cue ` and `LIST/adtl` chunks (also spelled `list/adtl`) from `original.wav` (using `dwSampleOffset` for `data` cues when no `plst` chunk is present), rescales sample positions and region ends by `target_sample_rate / source_sample_rate`, streams `processed.wav`'s `data` and unknown chunks byte-for-byte into a temp file, and atomically publishes it at `out.wav`. Each WAV write prints a one-line summary to stderr (`--quiet` suppresses it).
 
 Example on the bundled synthetic fixture `tests/fixtures/marked.wav`:
 
@@ -118,13 +118,29 @@ Common workflows:
   ```
 - `--replace` (the default) replaces the target's entire cue and adtl metadata, including secondary entries and orphans. `--merge` keeps both sets, reserving orphan IDs before renumbering collisions. The summary counts replaced markers and dropped extra subchunks separately. Copy scales and clips each associated region by both endpoints.
 - Text exports are interchange formats. The wavcues CSV represents primary fields, including label, note, region text and codepage. It omits secondary entries, orphans and raw byte encodings. It uses frame as the sample offset and cannot represent independent playlist positions. Import rejects conflicting offsets or unencodable region text. Use `copy` to retain the original label bytes. For legacy text export, supply `--label-encoding` as a fallback after UTF-8. Otherwise undecodable bytes appear as literal escapes, with a warning on stderr. Listed and exported text ends at its first NUL, so padding after a label is not shown.
-- Repair deterministic framing issues:
+- Repair deterministic framing issues (if `repair` can read a file that another command refuses, the error gives the command):
   ```sh
   wavcues repair malformed.wav -o fixed.wav
   ```
   `repair` can restore a missing odd-byte pad when the following chunk chain establishes the boundary. It also handles a `LIST/adtl` whose writer never pads, if the entry sizes lead exactly from one standard entry to the next up to the end. Several missing pads between top-level chunks, or a mix of padded and unpadded entries, can still be refused. It adds missing text terminators (so does any write that keeps such a label, for example `--merge`), deduplicates IDs, sorts cues and rebuilds marker chunk sizes. It can correct a container size that cuts through an otherwise intact payload or extends past EOF. A complete declared container always wins. A recording cut at an exact chunk boundary can look like an oversized declaration, so inspect the result before replacing the original.
 
   Ambiguous pads, top-level adtl entries after an adtl list, and malformed nested lengths are refused with exit 3. The tool never extends a LIST into neighboring chunks to recover a possible label. Keep a backup when repairing damaged files.
+
+## What is read, warned about and ignored
+
+| Data in the file | `wavcues` |
+| --- | --- |
+| `cue ` points, `LIST/adtl` labels, notes and regions, `bext` time reference | Read |
+| iXML `SYNC_POINT_LIST`, Adobe XMP markers (`_PMX`), RF64 `r64m` markers, ID3 chapters | Not read. Counted, with a warning |
+| A point marker that also starts a `smpl` loop, which is how REAPER stores regions | Read as a point, with a warning that gives the end of the loop |
+| `labl`, `note` or `ltxt` outside `LIST/adtl`, and marker chunks after the end of the container | Not read, with a warning |
+| Other `smpl` loops, `bext` and iXML notes, and vendor chunks such as Pro Tools `regn` | Ignored, no warning |
+
+- Chunks that hold marker data are recognized in any letter case, for example `list`, `ADTL`, `CUE ` or `BEXT`. Marker chunks are written back in the standard spelling. Other chunks keep theirs.
+- Warnings go to stderr and do not change the exit code. `list --json` also has them in `warnings`, and the counts in `other_markers` (`count` is `null` if the chunk could not be checked).
+- `copy` and `export` warn about markers left behind in the source. `copy` and `import` warn when the target keeps markers elsewhere, since those may no longer match. Programs that follow EBU Tech 3306 use `r64m` instead of `cue `, so they would show the old ones.
+- A `smpl` loop is not turned into a region. Ordinary sampler loops use the same layout, and programs differ on whether the end frame is included.
+- iXML and XMP with a DOCTYPE, and chunks above 16 MiB, are not parsed. The warning then says that they could not be checked.
 
 ## Safety and exit codes
 
@@ -161,7 +177,7 @@ Exit codes:
 
 ### File limits
 
-- One data chunk. Chunk IDs must contain four printable ASCII bytes. RF64 requires a leading ds64 with a standard size table. Repeated IDs consume table entries in occurrence order.
+- One data chunk. Chunk IDs must contain four printable ASCII bytes. RF64 requires a leading ds64 with a standard size table. Up to 64 KiB of zero bytes after the table, as Pro Tools 2019 writes, are accepted and left out of the output. Repeated IDs consume table entries in occurrence order.
 - Up to 100,000 top-level chunks, cue points and entries per adtl list, with 64 MiB of combined adtl payloads. Merged output must fit the same limits.
 - Files with very many odd-sized chunks and printable pad bytes take quadratic time: a crafted 200 KB file with 20,000 such chunks took about 3 seconds to list.
 - Streamed WAVs with unknown sizes (`FFFFFFFF`), such as `ffmpeg -f wav -` writes to a pipe, are refused by every command. Write to a file instead, or rewrite it with `ffmpeg -i streamed.wav -c copy fixed.wav`.
@@ -174,7 +190,7 @@ Exit codes:
 - Does not synthesize or alter `smpl` loop points; it preserves the `smpl` chunk verbatim.
 - Does not support importing DaVinci Resolve marker EDL files (export only).
 - Does not support `BW64` containers or non-WAV containers (FLAC, MP3, M4A, AIFF, CAF), or compressed WAVs lacking a `fact` chunk.
-- Has been tried on only one real recording with named markers, from a Zoom handheld recorder, and has not been tested against WaveLab, Pro Tools, Cubase, REAPER, Audacity, or DaVinci Resolve installations. Compare `wavcues list` before and after on a file from your own device first.
+- Has been tried on public sample files from Zoom and Sound Devices recorders, Metacorder, Pro Tools, Nuendo, Adobe Audition, REAPER and others, but only a few of them contain named markers. It has not been tested against WaveLab, Pro Tools, Cubase, REAPER, Audacity, or DaVinci Resolve installations. Compare `wavcues list` before and after on a file from your own device first.
 
 ## Format basis
 
@@ -190,7 +206,7 @@ Tested on this repository's synthetic fixture `tests/fixtures/marked.wav` (48 kH
 - `ffmpeg` 9.1 / `ffprobe` 9.1: `ffprobe` reads 3 chapters but drops `tags.title` on chapters 2 and 3 after chapter 1's `note`. `ffmpeg -c copy` to WAV and encoding to FLAC both output 0 chapters. `ffmetadata` output from `wavcues` is read cleanly by `ffmpeg` 9.1 / `ffprobe` 9.1.
 - `wavinfo` 4.0.2: reads all 3 markers (`frame`, `label`, `note`, `length`) and `bext.time_reference` accurately, and confirms the 48 kHz copy and repair outputs. Its range-label reader raises a codec lookup error on the 96 kHz copy, whose region length and text were checked directly in the output bytes. Uses Latin-1/cp1252 by default (`info_encoding="utf-8"` decodes UTF-8 labels cleanly).
 - `wavefile` 11.0.0 (Node 22.23.5): throws `TypeError: Cannot read properties of undefined (reading 'start')` on `marked.wav` and `reordered.wav`; overwrites `labl` with `note` on `non_ascii.wav`; reports empty `cues: []` on `rf64_small.wav`. Writes cue positions into `dwSampleOffset` with `dwPosition=0`, which `wavcues` reads accurately. After `wavcues repair malformed.wav -o fixed.wav`, `wavefile` reads all 3 repaired cue points cleanly with unique IDs and sorted frames.
-- `wavcues` 0.1.2: preserves `data` and all non-cue/non-`LIST/adtl` chunks byte-for-byte (verified by SHA-256 via `tests/riff_walker.py`), keeps `labl`/`note`/`ltxt` strictly separate, preserves raw non-UTF-8 label bytes untouched, handles RF64 >4 GiB in streaming mode, repairs deterministic framing issues, and round-trips Audacity labels, REAPER CSV, wavcues CSV, and `ffmetadata`.
+- `wavcues` 0.1.3: preserves `data` and all chunks other than `cue ` and `LIST/adtl` (in any letter case) byte-for-byte (verified by SHA-256 via `tests/riff_walker.py`), keeps `labl`/`note`/`ltxt` strictly separate, preserves raw non-UTF-8 label bytes untouched, handles RF64 >4 GiB in streaming mode, repairs deterministic framing issues, and round-trips Audacity labels, REAPER CSV, wavcues CSV, and `ffmetadata`.
 
 Note on DAW/app testing: Audacity, REAPER, and DaVinci Resolve GUI applications were not run locally.
 

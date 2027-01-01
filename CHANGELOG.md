@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.3
+
+- Warn about markers that `wavcues` does not read: iXML `SYNC_POINT_LIST`, Adobe XMP (`_PMX`), RF64 `r64m` and ID3 chapters. `list` counts them, `copy` and `export` say that they were left behind, and `copy` and `import` say when the target keeps old ones. Earlier versions said nothing.
+- Warn when a point marker also starts a `smpl` loop, which is how REAPER stores regions. The end of such a region is still not copied.
+- Recognize marker chunks, `bext` and `plst` in any letter case. `ADTL` names and the `BEXT` time reference were ignored without a warning.
+- Warn about label chunks outside `LIST/adtl` and marker chunks after the end of the container.
+- Accept RF64 files with zero padding in `ds64`, as Pro Tools 2019 writes. Output files get a `ds64` without the padding.
+- Report duplicate IDs, unsorted cues and other marker problems on `copy`, `import`, `export` and `repair` too, one line per kind.
+- When a command refuses a file that `repair` can read, give the repair command in the error.
+- `list` writes its warnings to stderr instead of standard output. `--json` still has them in `warnings`, and adds `other_markers`.
+
 ## 0.1.2 - 2027-01-01
 
 - Read marker names from files that store them in a `list` chunk instead of `LIST`, as at least one Zoom handheld recorder does. Versions 0.1.0 and 0.1.1 copied such markers without their names and gave no warning. If you used them on such a file, run the copy again from the original recording.

@@ -16,7 +16,7 @@ pip install -e . pytest wavinfo==4.0.2
 pytest -v
 ```
 
-`tests/test_contract.py`, `tests/test_round2.py`, `tests/test_preservation.py` and `tests/test_publish.py` run against the independent chunk walker in `tests/riff_walker.py` and `wavinfo` (when installed). To also run the optional `wavefile@11.0.0` verification check in `test_repair_malformed_fixture`, install `wavefile@11.0.0` with npm and point `WAVCUES_WAVEFILE_DIR` at its package directory:
+The tests run against the independent chunk walker in `tests/riff_walker.py` and `wavinfo` (when installed). To also run the optional `wavefile@11.0.0` verification check in `test_repair_malformed_fixture`, install `wavefile@11.0.0` with npm and point `WAVCUES_WAVEFILE_DIR` at its package directory:
 
 ```sh
 WAVCUES_WAVEFILE_DIR=/path/to/node_modules/wavefile pytest -v
