@@ -28,6 +28,7 @@ from .model import (
     decode_display_bytes,
     resolve_codepage_codec,
 )
+from .publish import publish_temp
 
 STREAM_BLOCK_SIZE = 4 * 1024 * 1024  # 4 MiB streaming buffer
 RIFF_MAX_SIZE = 0xFFFFFFFF
@@ -72,6 +73,14 @@ def _extract_raw_cstr(raw: bytes, label: str, warnings: list[str]) -> bytes:
         return raw[:-1]
     warnings.append(f"{label} missing NUL terminator")
     return raw
+
+
+def _shown(raw: bytes, label: str, warnings: list[str]) -> bytes:
+    """Text ends at its first NUL. Writers may pad fields to a fixed width after it."""
+    text, _, rest = raw.partition(b"\x00")
+    if rest.strip(b"\x00"):
+        warnings.append(f"{label} has bytes after its NUL terminator that are not shown")
+    return text
 
 
 def _decode_fixed_ascii(raw: bytes) -> str:
@@ -131,8 +140,61 @@ def _pad_present(
     if not _chain_reaches_end(fh, end, limit, sizes):
         return True
     if _chain_reaches_end(fh, end + 1, limit, sizes):
-        raise MalformedFileError(f"Ambiguous pad byte at offset {end}")
+        raise _AmbiguousPadError(f"Ambiguous pad byte at offset {end}")
     return False
+
+
+class _AmbiguousPadError(MalformedFileError):
+    """Both readings of a pad byte lead to a complete chunk chain."""
+
+
+def _frame_adtl(payload: bytes) -> list[tuple[bytes, bytes, bytes]]:
+    """Split a LIST/adtl payload into (ID, data, pad). An absent pad is b""."""
+    items: list[tuple[bytes, bytes, bytes]] = []
+    pos = 4
+    stream = io.BytesIO(payload)
+    total = len(payload)
+    while pos < total:
+        # Tolerate a single trailing NUL pad byte at end of LIST chunk.
+        if total - pos == 1 and payload[pos] == 0:
+            break
+        if pos + 8 > total or len(items) >= MAX_CHUNKS:
+            raise MalformedFileError(f"Invalid LIST/adtl subchunk count or header at {pos}")
+        scid, scsize = struct.unpack_from("<4sI", payload, pos)
+        if not _is_valid_fourcc(scid):
+            raise MalformedFileError(f"Invalid adtl chunk ID at {pos}")
+        start = pos + 8
+        end = start + scsize
+        if end > total:
+            raise MalformedFileError(
+                f"LIST/adtl subchunk {scid!r} at offset {pos} declares {scsize} bytes "
+                f"exceeding LIST payload ({total} bytes)"
+            )
+        pos = end
+        if scsize & 1 and _pad_present(stream, end, total, {}):
+            pos += 1
+        items.append((scid, payload[start:end], payload[end:pos]))
+    return items
+
+
+def _frame_unpadded_adtl(payload: bytes) -> list[tuple[bytes, bytes, bytes]] | None:
+    """Frame a list from a writer that never pads, or return None.
+
+    Every declared size must lead exactly to another standard ID and the last one
+    exactly to the end of the list. A pad byte anywhere breaks that chain.
+    """
+    items: list[tuple[bytes, bytes, bytes]] = []
+    pos = 4
+    while pos < len(payload):
+        if pos + 8 > len(payload) or len(items) >= MAX_CHUNKS:
+            return None
+        scid, scsize = struct.unpack_from("<4sI", payload, pos)
+        end = pos + 8 + scsize
+        if scid not in _KNOWN_ADTL_SUBCHUNKS or end > len(payload):
+            return None
+        items.append((scid, payload[pos + 8:end], b""))
+        pos = end
+    return items
 
 
 def _parse_cue_chunk(
@@ -182,47 +244,38 @@ def _parse_adtl_subchunks(
     and orphan subchunks are never silently dropped.
     """
     items: list[tuple[bytes, int | None, bytes, str | None, LtxtEntry | None, bytes]] = []
-    pos = 4
-    stream = io.BytesIO(payload)
-    total = len(payload)
-    while pos < total:
-        # Tolerate a single trailing NUL pad byte at end of LIST chunk.
-        if total - pos == 1 and payload[pos] == 0:
-            break
-        if pos + 8 > total or len(items) >= MAX_CHUNKS:
-            raise MalformedFileError(f"Invalid LIST/adtl subchunk count or header at {pos}")
-        scid, scsize = struct.unpack_from("<4sI", payload, pos)
-        if not _is_valid_fourcc(scid):
-            raise MalformedFileError(f"Invalid adtl chunk ID at {pos}")
-        start = pos + 8
-        end = start + scsize
-        if end > total:
-            raise MalformedFileError(
-                f"LIST/adtl subchunk {scid!r} at offset {pos} declares {scsize} bytes "
-                f"exceeding LIST payload ({total} bytes)"
-            )
-        data = payload[start:end]
-        pos = end
-        if scsize & 1:
-            if _pad_present(stream, end, total, {}):
-                pos += 1
-            else:
-                warnings.append(f"LIST/adtl subchunk {scid!r} missing pad byte")
-
-        pad = payload[end:pos] or b"\x00"
+    try:
+        frames = _frame_adtl(payload)
+    except _AmbiguousPadError:
+        raise
+    except MalformedFileError:
+        unpadded = _frame_unpadded_adtl(payload)
+        if unpadded is None:
+            raise
+        frames = unpadded
+    for scid, data, pad in frames:
+        if len(data) & 1 and not pad:
+            warnings.append(f"LIST/adtl subchunk {scid!r} missing pad byte")
+        pad = pad or b"\x00"
 
         if scid == b"labl" and len(data) >= 4:
             cue_id = struct.unpack_from("<I", data, 0)[0]
             raw_text = _extract_raw_cstr(data[4:], f"labl[{cue_id}]", warnings)
             text = decode_display_bytes(
-                raw_text, f"labl[{cue_id}]", label_encoding=label_encoding, warnings=warnings
+                _shown(raw_text, f"labl[{cue_id}]", warnings),
+                f"labl[{cue_id}]",
+                label_encoding=label_encoding,
+                warnings=warnings,
             )
             items.append((scid, cue_id, data, text, None, pad))
         elif scid == b"note" and len(data) >= 4:
             cue_id = struct.unpack_from("<I", data, 0)[0]
             raw_text = _extract_raw_cstr(data[4:], f"note[{cue_id}]", warnings)
             text = decode_display_bytes(
-                raw_text, f"note[{cue_id}]", label_encoding=label_encoding, warnings=warnings
+                _shown(raw_text, f"note[{cue_id}]", warnings),
+                f"note[{cue_id}]",
+                label_encoding=label_encoding,
+                warnings=warnings,
             )
             items.append((scid, cue_id, data, text, None, pad))
         elif scid == b"ltxt" and len(data) >= 20:
@@ -236,7 +289,7 @@ def _parse_adtl_subchunks(
             )
             text = (
                 decode_display_bytes(
-                    raw_text,
+                    _shown(raw_text, f"ltxt[{cue_id}]", warnings),
                     f"ltxt[{cue_id}]",
                     codepage=codepage,
                     label_encoding=label_encoding,
@@ -773,7 +826,36 @@ def build_adtl_payload(
         return None
     if len(subchunks) > MAX_CHUNKS or 4 + sum(map(len, subchunks)) > MAX_ADTL_BYTES:
         raise MalformedFileError("Combined adtl metadata exceeds supported limits")
-    return b"adtl" + b"".join(subchunks)
+    payload = b"adtl" + b"".join(subchunks)
+    # Kept pad bytes can, by coincidence, make a new neighbor ambiguous.
+    try:
+        framed = [_pack_subchunk(*item) for item in _frame_adtl(payload)]
+    except MalformedFileError as exc:
+        raise MalformedFileError(f"Nothing written: the adtl list would be unreadable ({exc})") from exc
+    if framed != subchunks:
+        raise MalformedFileError("Nothing written: the adtl list would be read back differently")
+    return payload
+
+
+def _check_written(path: Path, plan: list[tuple]) -> None:
+    """Refuse to publish a file that this parser cannot read back as planned.
+
+    Non-zero pad bytes are preserved. Next to new chunk sizes, one can rarely make
+    the chunk chain readable in two ways.
+    """
+    expected = [
+        (item[1].chunk_id, item[1].effective_size) if item[0] == "copy"
+        else (item[1], len(item[2]))
+        for item in plan
+    ]
+    try:
+        written = parse_wav(path)
+    except MalformedFileError as exc:
+        raise MalformedFileError(f"Nothing written: the output would be unreadable ({exc})") from exc
+    if [
+        (c.chunk_id, c.effective_size) for c in written.chunks if c.chunk_id != b"ds64"
+    ] != expected:
+        raise MalformedFileError("Nothing written: the output would be read back differently")
 
 
 def _chunk_disk_size(payload_len: int) -> int:
@@ -820,20 +902,6 @@ def ensure_safe_output_path(
         raise SafetyRefusalError(
             f"Refusing to overwrite existing output file {out_path}; pass --force to replace it"
         )
-
-
-def publish_temp(tmp_path: Path, path: Path, *, overwrite: bool) -> None:
-    """Publish the completed inode without a check-then-replace race."""
-    if overwrite:
-        os.replace(tmp_path, path)
-        return
-    try:
-        # Same-directory hard links create an entry only when the name is free.
-        # A filesystem without hard links must fail closed.
-        os.link(tmp_path, path)
-    except FileExistsError as exc:
-        raise SafetyRefusalError(f"Output already exists: {path}") from exc
-    tmp_path.unlink()
 
 
 def write_wav_streaming(
@@ -976,6 +1044,7 @@ def write_wav_streaming(
 
             dst.flush()
 
+        _check_written(tmp_path, plan)
         os.chmod(tmp_path, target_mode)
         publish_temp(tmp_path, out_path, overwrite=overwrite)
     except BaseException:

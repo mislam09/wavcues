@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import math
 import os
@@ -37,6 +38,7 @@ from .formats import (
     parse_fps,
 )
 from .model import Marker, WavDocument
+from .publish import publish_temp
 from .riff import (
     ACTIVE_TEMP_FILES,
     cleanup_active_temp_files,
@@ -44,7 +46,6 @@ from .riff import (
     deduplicate_and_sort_markers,
     ensure_safe_output_path,
     parse_wav,
-    publish_temp,
     write_wav_streaming,
 )
 
@@ -165,7 +166,7 @@ def _emit_warnings(warnings: list[str], quiet: bool) -> None:
     if quiet:
         return
     for w in warnings:
-        if "dwPosition" in w or "non-UTF-8" in w or "Orphan" in w or "truncated" in w:
+        if any(key in w for key in ("dwPosition", "non-UTF-8", "Orphan", "truncated", "not shown")):
             sys.stderr.write(f"wavcues: warning: {w}\n")
 
 
@@ -266,7 +267,11 @@ def _cmd_export(args: argparse.Namespace) -> int:
         ensure_safe_output_path(out_path, [inp], in_place=False, force=args.force)
         _write_text_atomic(out_path, out_text, overwrite=args.force)
     else:
+        # The text already has its line ends. Windows would turn \r\n into \r\r\n.
+        if isinstance(sys.stdout, io.TextIOWrapper):
+            sys.stdout.reconfigure(newline="")
         sys.stdout.write(out_text)
+    _emit_warnings([w for w in doc.warnings if "non-UTF-8" in w or "not shown" in w], False)
     return EXIT_OK
 
 

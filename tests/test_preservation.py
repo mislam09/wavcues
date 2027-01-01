@@ -283,3 +283,124 @@ def test_cannot_write_more_points_than_reader_accepts(tmp_path):
     with patch.object(riff, "MAX_CHUNKS", 3):
         assert cli.main(["copy", str(src), str(src), "--merge", "-o", str(out)]) == 3
     assert not out.exists()
+
+
+def test_region_lengths_follow_rounded_endpoints(tmp_path):
+    # At 44.1 to 48 kHz: 3 -> 3, 6 -> 7 and 7 -> 8. Scaling lengths alone gives 3 and 4.
+    src = wav(tmp_path / "src.wav", cue((1, 3, 3)), adtl(region(3), region(4)), rate=44100)
+    dst = wav(tmp_path / "dst.wav")
+    run_cli("copy", str(src), str(dst), "--in-place", check=True)
+    assert markers(dst)[0]["frame"] == 3
+    assert region(4) + region(5) in dst.read_bytes()
+
+
+def test_renumbered_cue_keeps_its_secondary_entries(tmp_path):
+    first = wav(tmp_path / "first.wav", cue((1, 10, 10)), adtl(label(1, b"target")))
+    second = wav(tmp_path / "second.wav", cue((1, 20, 20)), adtl(label(1, b"main"), label(1, b"extra")))
+    run_cli("copy", str(second), str(first), "--merge", "--in-place", check=True)
+    assert [(m["id"], m["labl"]) for m in markers(first)] == [(1, "target"), (2, "main")]
+    data = first.read_bytes()
+    assert label(2, b"extra") in data and label(1, b"extra") not in data
+
+
+@pytest.mark.parametrize("address", [(b"data", 4, 0), (b"data", 0, 4), (b"slnt", 0, 0)])
+def test_copy_refuses_nonlinear_cue_addresses(tmp_path, address):
+    key, chunk_start, block_start = address
+    point = struct.pack("<III4sIII", 1, 1, 10, key, chunk_start, block_start, 10)
+    source = wav(tmp_path / "src.wav", chunk(b"cue ", point))
+    refused(tmp_path, "copy", source, CLEAN)
+    run_cli("repair", str(source), "--in-place", check=True)
+    assert point in source.read_bytes()
+
+
+def test_unused_ds64_entry_is_refused(tmp_path):
+    body = fmt() + chunk(b"data", bytes(200))
+    ds = struct.pack("<QQQI4sQ", len(body) + 52, 200, 200, 1, b"XTRA", 6)
+    source = tmp_path / "ds.wav"
+    source.write_bytes(b"RF64" + uint(0xFFFFFFFF) + b"WAVE" + chunk(b"ds64", ds) + body)
+    assert run_cli("list", str(source)).returncode == 3
+    refused(tmp_path, "repair", source)
+    refused(tmp_path, "copy", MARKED, source, "--clamp")
+
+
+def test_second_data_chunk_is_refused(tmp_path):
+    source = wav(tmp_path / "two.wav", chunk(b"data", bytes(100)))
+    assert run_cli("list", str(source)).returncode == 3
+    refused(tmp_path, "repair", source)
+    refused(tmp_path, "copy", MARKED, source)
+
+
+def test_only_repair_extends_a_cut_container(tmp_path):
+    source = wav(tmp_path / "cut.wav", POINTS, chunk(b"JUNK", bytes(40)))
+    data = bytearray(source.read_bytes())
+    data[4:8] = uint(len(data) - 8 - 10)
+    source.write_bytes(data)
+    assert run_cli("list", str(source)).returncode == 3
+    assert run_cli("export", str(source), "--to", "csv").returncode == 3
+    refused(tmp_path, "copy", MARKED, source)
+    refused(tmp_path, "copy", source, CLEAN)
+    run_cli("repair", str(source), "--in-place", check=True)
+    assert [m["frame"] for m in markers(source)] == [20, 30]
+
+
+@pytest.mark.parametrize("in_place", [False, True])
+def test_output_that_would_be_ambiguous_is_not_published(tmp_path, in_place):
+    # The kept pad Z lets JUNK be read one byte early, as ZJUN, when the file is this long.
+    body = (fmt() + chunk(b"MYCK", b"a", pad=b"Z") + chunk(b"JUNK", b"hi")
+            + chunk(b"data", bytes(577 - 228)))
+    target = tmp_path / "pad.wav"
+    original = b"RIFF" + uint(4 + len(body)) + b"WAVE" + body
+    target.write_bytes(original)
+    where = ["--in-place"] if in_place else ["-o", str(tmp_path / "out.wav")]
+    result = run_cli("copy", str(MARKED), str(target), "--clamp", *where)
+    assert result.returncode == 3 and "Nothing written" in result.stderr
+    assert target.read_bytes() == original and list(tmp_path.iterdir()) == [target]
+    run_cli("copy", str(MARKED), str(target), "--clamp", "--normalize-chunks", *where, check=True)
+
+
+def test_nul_padded_text_is_cut_for_display_only(tmp_path):
+    padded = label(1, b"Intro".ljust(31, b"\0"))
+    junk = label(2, b"Verse\0\xff\xfe")
+    source = wav(tmp_path / "padded.wav", POINTS, adtl(padded, junk))
+    assert [m["labl"] for m in markers(source)] == ["Intro", "Verse"]
+    for kind in ("audacity", "reaper-csv", "csv", "ffmetadata", "edl"):
+        result = run_cli("export", str(source), "--to", kind, "--fps", "25", check=True)
+        assert "Intro" in result.stdout and "\0" not in result.stdout
+        assert "labl[2] has bytes after its NUL" in result.stderr
+    out = tmp_path / "out.wav"
+    run_cli("copy", str(source), str(CLEAN), "-o", str(out), check=True)
+    assert padded in out.read_bytes() and junk in out.read_bytes()
+
+
+@pytest.mark.parametrize("texts", [(b"ab", b"ab", b"ab"), (b"ab", b"a", b"ab", b"abcd"), (b"ab",) * 4])
+def test_list_from_a_writer_that_never_pads(tmp_path, texts):
+    entries = [label(1 + n % 2, text) for n, text in enumerate(texts)]
+    bare = [e[:-1] if len(t) % 2 == 0 else e for e, t in zip(entries, texts)]
+    source = wav(tmp_path / "bare.wav", POINTS, adtl(*bare))
+    assert [m["labl"] for m in markers(source)] == [t.decode() for t in texts[:2]]
+    run_cli("repair", str(source), "--in-place", check=True)
+    assert all(e in source.read_bytes() for e in entries)
+    # A damaged size must still be refused.
+    broken = wav(tmp_path / "broken.wav", POINTS, adtl(bare[0], *bare[1:-1], bare[-1][:-1]))
+    refused(tmp_path, "repair", broken)
+
+
+def test_undecodable_labels_warn_on_export(tmp_path):
+    source = wav(tmp_path / "legacy.wav", POINTS, adtl(label(1, b"\x93v\x94")))
+    result = run_cli("export", str(source), "--to", "audacity", check=True)
+    assert "\\x93v\\x94" in result.stdout and "non-UTF-8" in result.stderr
+    assert not run_cli("export", str(MARKED), "--to", "audacity", check=True).stderr
+
+
+@pytest.mark.parametrize("kind", ["csv", "reaper-csv", "audacity"])
+def test_stdout_line_ends_match_the_file(tmp_path, monkeypatch, kind):
+    import io
+    import sys
+    from wavcues import cli
+    raw = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(raw, newline="\r\n"))  # as on Windows
+    assert cli.main(["export", str(MARKED), "--to", kind]) == 0
+    sys.stdout.flush()
+    out = tmp_path / "out"
+    assert cli.main(["export", str(MARKED), "--to", kind, "-o", str(out)]) == 0
+    assert raw.getvalue() == out.read_bytes()
