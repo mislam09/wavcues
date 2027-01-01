@@ -7,9 +7,11 @@ import io
 import json
 import math
 import os
+import shlex
 import signal
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 from dataclasses import replace
@@ -170,6 +172,26 @@ def _emit_warnings(warnings: list[str], quiet: bool) -> None:
             sys.stderr.write(f"wavcues: warning: {w}\n")
 
 
+def _shell_quote(path: Path) -> str:
+    return subprocess.list2cmdline([str(path)]) if os.name == "nt" else shlex.quote(str(path))
+
+
+def _open_wav(path: Path, label_encoding: str | None = None) -> WavDocument:
+    """Parse a WAV. If only `repair` can read it, say so in the error."""
+    try:
+        return parse_wav(path, label_encoding=label_encoding)
+    except MalformedFileError as exc:
+        try:
+            parse_wav(path, repair=True)
+        except (WavCuesError, ValueError, OverflowError, struct.error, OSError):
+            raise exc from None
+        fixed = path.with_name(f"{path.stem}-repaired{path.suffix}")
+        raise MalformedFileError(
+            f"{exc}. This can be repaired: "
+            f"wavcues repair {_shell_quote(path)} -o {_shell_quote(fixed)}"
+        ) from exc
+
+
 def _emit_summary(
     out_path: Path, written: int, replaced: int, dropped: int, quiet: bool
 ) -> None:
@@ -232,7 +254,7 @@ def _require_linear(doc: WavDocument) -> None:
 
 def _cmd_list(args: argparse.Namespace) -> int:
     enc = _validate_encoding(args.label_encoding)
-    doc = parse_wav(Path(args.input), label_encoding=enc)
+    doc = _open_wav(Path(args.input), enc)
     if args.json:
         sys.stdout.write(json.dumps(doc.to_dict(), indent=2, ensure_ascii=False) + "\n")
     else:
@@ -243,7 +265,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
 def _cmd_export(args: argparse.Namespace) -> int:
     enc = _validate_encoding(args.label_encoding)
     inp = Path(args.input)
-    doc = parse_wav(inp, label_encoding=enc)
+    doc = _open_wav(inp, enc)
     _require_linear(doc)
     fmt = args.to
     if fmt == "audacity":
@@ -279,7 +301,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
     inp = Path(args.input)
     markers_path = Path(args.markers)
     out_path = _resolve_output_wav(args, inp, [inp, markers_path])
-    doc = parse_wav(inp)
+    doc = _open_wav(inp)
     _require_linear(doc)
     if not markers_path.exists():
         raise UsageError(f"Markers file not found: {markers_path}")
@@ -343,8 +365,8 @@ def _cmd_copy(args: argparse.Namespace) -> int:
     if args.offset_ms is not None and not math.isfinite(args.offset_ms):
         raise UsageError(f"--offset-ms must be a finite number, got {args.offset_ms!r}")
 
-    src_doc = parse_wav(src_path, label_encoding=enc)
-    tgt_doc = parse_wav(tgt_path, label_encoding=enc)
+    src_doc = _open_wav(src_path, enc)
+    tgt_doc = _open_wav(tgt_path, enc)
 
     _require_linear(src_doc)
     _require_linear(tgt_doc)

@@ -617,7 +617,7 @@ def parse_wav(
                 elif repair:
                     warnings.append(f"Restoring missing pad after {cid!r}")
                 else:
-                    raise MalformedFileError(f"Missing pad after {cid!r}. Run repair")
+                    raise MalformedFileError(f"Missing pad after {cid!r}")
             chunks.append(ChunkSpan(cid, declared_size, eff_size, payload_offset, list_type, pad))
             pos = end + len(pad)
 
