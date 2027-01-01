@@ -121,7 +121,12 @@ def test_signal_during_exclusive_creation_leaves_nothing(tmp_path, monkeypatch):
     monkeypatch.setattr(publish, "_native_rename", lambda src, dst: False)
     monkeypatch.setattr(os, "link", unsupported)
     monkeypatch.setattr(Path, "open", open_and_interrupt)
-    assert cli.main(commands(out)[0]) == 130
+    # Background shells start processes with SIGINT ignored.
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        assert cli.main(commands(out)[0]) == 130
+    finally:
+        signal.signal(signal.SIGINT, previous)
     assert not list(tmp_path.iterdir())
     assert not signal.pthread_sigmask(signal.SIG_BLOCK, []) & {signal.SIGINT, signal.SIGTERM}
 
