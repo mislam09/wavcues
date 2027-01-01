@@ -228,6 +228,11 @@ class ChunkSpan:
         }
 
 
+def _frames(ends: list[int]) -> str:
+    more = f" and {len(ends) - 10} more" if len(ends) > 10 else ""
+    return f"frame {' or '.join(map(str, ends[:10]))}{more}"
+
+
 @dataclass
 class WavDocument:
     """Parsed structure of a RIFF/RF64 WAV file (without PCM audio in RAM)."""
@@ -253,20 +258,29 @@ class WavDocument:
     trailing_size: int = 0
     warnings: list[str] = field(default_factory=list)
     other_markers: list[OtherMarkers] = field(default_factory=list)
-    # (cue ID, loop end) of point markers that also start a `smpl` loop.
-    looped_markers: list[tuple[int, int]] = field(default_factory=list)
+    # (cue ID, loop ends) of point markers that also start `smpl` loops.
+    looped_markers: list[tuple[int, list[int]]] = field(default_factory=list)
 
-    def unread(self, verb: str, *, loops: bool = True) -> list[str]:
-        """Describe marker data that wavcues does not read, for example "not copied"."""
-        out = [other.describe(verb) for other in self.other_markers]
-        if loops and self.looped_markers:
-            cue_id, end = self.looped_markers[0]
-            more = len(self.looped_markers) - 1
-            out.append(
-                f"Marker {cue_id} starts a sampler loop (smpl) that ends at frame {end}"
-                f"{f', and {more} more do so' if more else ''}. "
-                f"REAPER stores regions this way. The end was {verb}"
-            )
+    def unread(self, outcome: str) -> list[str]:
+        """Say what happened to marker data wavcues does not read, for example "not copied"."""
+        return [other.describe(outcome) for other in self.other_markers] + [
+            f"Marker {cue_id} may be a region that ends at {_frames(ends)}, because REAPER "
+            f"stores regions as sampler loops (smpl). The end was {outcome}"
+            for cue_id, ends in self.looped_markers
+        ]
+
+    def kept(self, *, replaced: bool) -> list[str]:
+        """Say what a target keeps although its cue markers changed."""
+        out = [
+            other.describe("kept and may not match the new cue markers")
+            for other in self.other_markers
+        ]
+        if replaced:
+            out += [
+                f"Old marker {cue_id} was replaced, but the sampler loop (smpl) that starts there and "
+                f"ends at {_frames(ends)} was kept. It may belong to an old region"
+                for cue_id, ends in self.looped_markers
+            ]
         return out
 
     def to_dict(self) -> dict[str, Any]:

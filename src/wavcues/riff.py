@@ -727,10 +727,12 @@ def parse_wav(
     if frames != sorted(frames):
         warnings.append("Cue points are not sorted by frame")
 
-    loop_ends = dict(loops)
+    loop_ends: dict[int, list[int]] = defaultdict(list)
+    for start, end in sorted(set(loops)):
+        if end > start:
+            loop_ends[start].append(end)
     looped = [
-        (m.id, loop_ends[m.frame]) for m in markers
-        if not m.is_region and loop_ends.get(m.frame, 0) > m.frame
+        (m.id, loop_ends[m.frame]) for m in markers if not m.is_region and m.frame in loop_ends
     ]
 
     return WavDocument(

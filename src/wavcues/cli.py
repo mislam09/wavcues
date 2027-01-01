@@ -261,9 +261,6 @@ def _transform_markers(
     return out
 
 
-_KEPT = "kept and may not match the new cue markers"
-
-
 def _require_linear(doc: WavDocument) -> None:
     if doc.have_plst:
         raise MalformedFileError("Playlist WAVs support list only")
@@ -311,7 +308,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
         if isinstance(sys.stdout, io.TextIOWrapper):
             sys.stdout.reconfigure(newline="")
         sys.stdout.write(out_text)
-    _emit_warnings(_shorten(_marker_warnings(doc)) + doc.unread("not exported"))
+    _emit_warnings(_shorten(_marker_warnings(doc) + doc.unread("not exported")))
     return EXIT_OK
 
 
@@ -370,7 +367,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
         overwrite=args.in_place or args.force,
     )
     _emit_warnings(
-        _shorten(_marker_warnings(doc)) + doc.unread(_KEPT, loops=not args.merge), args.quiet
+        _shorten(_marker_warnings(doc) + doc.kept(replaced=not args.merge)), args.quiet
     )
     _emit_summary(out_path, len(final_markers), replaced, dropped, args.quiet)
     return EXIT_OK
@@ -387,12 +384,13 @@ def _cmd_copy(args: argparse.Namespace) -> int:
 
     src_doc = _open_wav(src_path, enc)
     tgt_doc = _open_wav(tgt_path, enc)
-    source_warnings = _shorten(_marker_warnings(src_doc)) + src_doc.unread("not copied")
+    source_warnings = _shorten(_marker_warnings(src_doc) + src_doc.unread("not copied"))
 
     _require_linear(src_doc)
     _require_linear(tgt_doc)
+    # Before any refusal, because these can explain it.
+    _emit_warnings(source_warnings, args.quiet, prefix="source: ")
     if not src_doc.markers and not args.allow_empty:
-        _emit_warnings(source_warnings, args.quiet, prefix="source: ")
         raise SafetyRefusalError(
             f"Source file {src_path} contains 0 markers; pass --allow-empty to proceed"
         )
@@ -431,9 +429,8 @@ def _cmd_copy(args: argparse.Namespace) -> int:
         normalize_chunks=args.normalize_chunks,
         overwrite=args.in_place or args.force,
     )
-    _emit_warnings(source_warnings, args.quiet, prefix="source: ")
     _emit_warnings(
-        _shorten(_marker_warnings(tgt_doc)) + tgt_doc.unread(_KEPT, loops=not args.merge),
+        _shorten(_marker_warnings(tgt_doc) + tgt_doc.kept(replaced=not args.merge)),
         args.quiet,
         prefix="target: ",
     )

@@ -220,6 +220,26 @@ def test_region_saved_as_a_sampler_loop(tmp_path: Path) -> None:
     assert "1200" not in run_cli("copy", str(plain), str(source), "-o", out, "--force", "--merge").stderr
 
 
+@pytest.mark.parametrize("loops", [[(800, 1200), (800, 800)], [(800, 1200), (800, 1300), (800, 900)]])
+def test_every_loop_at_a_marker_is_reported(tmp_path: Path, loops: list[tuple[int, int]]) -> None:
+    source = wav(tmp_path / "s.wav", cue((1, 800), (2, 800)), smpl(*loops))
+    warnings = info(source)["warnings"]
+    ends = " or ".join(str(end) for _, end in sorted(loops) if end > 800)
+    assert len(warnings) == 2
+    assert all(f"ends at frame {ends}," in w for w in warnings)
+    done = run_cli("copy", str(source), str(source), "-o", str(tmp_path / "o.wav"))
+    assert done.stderr.count("source: ") == 1 and "1 more like this" in done.stderr
+    assert "Old marker 1 was replaced, but the sampler loop" in done.stderr
+
+
+def test_a_copy_refused_for_bounds_still_mentions_unread_markers(tmp_path: Path) -> None:
+    source = wav(tmp_path / "s.wav", _chunk(b"_PMX", xmp(1)), cue((1, 999_999)))
+    done = run_cli("copy", str(source), str(wav(tmp_path / "t.wav")), "-o", str(tmp_path / "o.wav"))
+    assert done.returncode == 4
+    assert "out of bounds" in done.stderr
+    assert "source: 1 marker in Adobe XMP (_PMX) was not copied" in done.stderr
+
+
 @pytest.mark.parametrize("change", [bytes.upper, bytes.title])
 def test_marker_chunks_are_read_in_any_letter_case(tmp_path: Path, change) -> None:
     bext = bytearray(602)
