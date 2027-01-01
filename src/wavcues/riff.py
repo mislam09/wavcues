@@ -34,6 +34,7 @@ STREAM_BLOCK_SIZE = 4 * 1024 * 1024  # 4 MiB streaming buffer
 RIFF_MAX_SIZE = 0xFFFFFFFF
 MAX_CHUNKS = 100_000
 MAX_ADTL_BYTES = 64 * 1024 * 1024
+MAX_DS64_PADDING = 64 * 1024
 _KNOWN_ADTL_SUBCHUNKS = {b"labl", b"note", b"ltxt", b"file"}
 _TEXT_ADTL_SUBCHUNKS = {b"labl", b"note", b"ltxt"}
 
@@ -533,13 +534,17 @@ def parse_wav(
                 ds64_riff_64, ds64_data_size, ds64_sample_count, table_len = struct.unpack(
                     "<QQQI", fh.read(28)
                 )
-                if table_len > MAX_CHUNKS or 28 + table_len * 12 != eff_size:
+                padding = eff_size - 28 - table_len * 12
+                if table_len > MAX_CHUNKS or not 0 <= padding <= MAX_DS64_PADDING:
                     raise MalformedFileError("Unsupported ds64 table length or extension")
                 sizes[b"data"].append(ds64_data_size)
                 for _ in range(table_len):
                     tid, tsize = struct.unpack("<4sQ", fh.read(12))
                     ds64_table.append((tid, tsize))
                     sizes[tid].append(tsize)
+                # Pro Tools reserves zeroed room for table entries it does not count.
+                if any(fh.read(padding)):
+                    raise MalformedFileError("Unsupported ds64 table length or extension")
                 parse_limit = 8 + ds64_riff_64
                 if parse_limit > file_size:
                     if not repair:
