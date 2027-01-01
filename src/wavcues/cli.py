@@ -7,6 +7,7 @@ import io
 import json
 import math
 import os
+import re
 import shlex
 import signal
 import stat
@@ -112,10 +113,6 @@ def _format_list_text(doc: WavDocument) -> str:
             lines.append(
                 f"  [{m.id}] {kind:6s} frame={m.frame} ({t_s:.6f}s)  " + "  ".join(extra)
             )
-    if doc.warnings:
-        lines.append("Warnings:")
-        for w in doc.warnings:
-            lines.append(f"  - {w}")
     return "\n".join(lines) + "\n"
 
 
@@ -164,12 +161,29 @@ def _resolve_output_wav(
     return out_path
 
 
-def _emit_warnings(warnings: list[str], quiet: bool) -> None:
-    if quiet:
-        return
+# Framing details that a copy, import or export neither loses nor passes on.
+_FRAMING_WARNINGS = ("missing NUL terminator", "missing pad byte", "trailing byte(s)")
+
+
+def _emit_warnings(warnings: list[str], quiet: bool = False, *, prefix: str = "") -> None:
+    if not quiet:
+        for w in warnings:
+            sys.stderr.write(f"wavcues: warning: {prefix}{w}\n")
+
+
+def _marker_warnings(doc: WavDocument) -> list[str]:
+    return [w for w in doc.warnings if not any(key in w for key in _FRAMING_WARNINGS)]
+
+
+def _shorten(warnings: list[str]) -> list[str]:
+    """Keep the first warning of each kind and count the others."""
+    kinds: dict[str, list[str]] = {}
     for w in warnings:
-        if any(key in w for key in ("dwPosition", "non-UTF-8", "Orphan", "truncated", "not shown")):
-            sys.stderr.write(f"wavcues: warning: {w}\n")
+        kinds.setdefault(re.sub(r"\d+", "#", w), []).append(w)
+    return [
+        group[0] + (f" (and {len(group) - 1} more like this, see `wavcues list`)" if group[1:] else "")
+        for group in kinds.values()
+    ]
 
 
 def _shell_quote(path: Path) -> str:
@@ -247,6 +261,9 @@ def _transform_markers(
     return out
 
 
+_KEPT = "kept and may not match the new cue markers"
+
+
 def _require_linear(doc: WavDocument) -> None:
     if doc.have_plst:
         raise MalformedFileError("Playlist WAVs support list only")
@@ -259,6 +276,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
         sys.stdout.write(json.dumps(doc.to_dict(), indent=2, ensure_ascii=False) + "\n")
     else:
         sys.stdout.write(_format_list_text(doc))
+    _emit_warnings(doc.warnings + doc.unread("not read by wavcues"))
     return EXIT_OK
 
 
@@ -293,7 +311,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
         if isinstance(sys.stdout, io.TextIOWrapper):
             sys.stdout.reconfigure(newline="")
         sys.stdout.write(out_text)
-    _emit_warnings([w for w in doc.warnings if "non-UTF-8" in w or "not shown" in w], False)
+    _emit_warnings(_shorten(_marker_warnings(doc)) + doc.unread("not exported"))
     return EXIT_OK
 
 
@@ -351,7 +369,9 @@ def _cmd_import(args: argparse.Namespace) -> int:
         normalize_chunks=args.normalize_chunks,
         overwrite=args.in_place or args.force,
     )
-    _emit_warnings(doc.warnings, args.quiet)
+    _emit_warnings(
+        _shorten(_marker_warnings(doc)) + doc.unread(_KEPT, loops=not args.merge), args.quiet
+    )
     _emit_summary(out_path, len(final_markers), replaced, dropped, args.quiet)
     return EXIT_OK
 
@@ -367,10 +387,12 @@ def _cmd_copy(args: argparse.Namespace) -> int:
 
     src_doc = _open_wav(src_path, enc)
     tgt_doc = _open_wav(tgt_path, enc)
+    source_warnings = _shorten(_marker_warnings(src_doc)) + src_doc.unread("not copied")
 
     _require_linear(src_doc)
     _require_linear(tgt_doc)
     if not src_doc.markers and not args.allow_empty:
+        _emit_warnings(source_warnings, args.quiet, prefix="source: ")
         raise SafetyRefusalError(
             f"Source file {src_path} contains 0 markers; pass --allow-empty to proceed"
         )
@@ -409,7 +431,12 @@ def _cmd_copy(args: argparse.Namespace) -> int:
         normalize_chunks=args.normalize_chunks,
         overwrite=args.in_place or args.force,
     )
-    _emit_warnings(src_doc.warnings + tgt_doc.warnings, args.quiet)
+    _emit_warnings(source_warnings, args.quiet, prefix="source: ")
+    _emit_warnings(
+        _shorten(_marker_warnings(tgt_doc)) + tgt_doc.unread(_KEPT, loops=not args.merge),
+        args.quiet,
+        prefix="target: ",
+    )
     _emit_summary(out_path, len(final_markers), replaced, dropped, args.quiet)
     return EXIT_OK
 
@@ -428,7 +455,7 @@ def _cmd_repair(args: argparse.Namespace) -> int:
         normalize_chunks=args.normalize_chunks,
         overwrite=args.in_place or args.force,
     )
-    _emit_warnings(doc.warnings, args.quiet)
+    _emit_warnings(_shorten(doc.warnings), args.quiet)
     _emit_summary(out_path, len(final_markers), 0, 0, args.quiet)
     return EXIT_OK
 

@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .elsewhere import OtherMarkers
+
 # Common RIFF/Windows codepage IDs used in `ltxt.wCodePage`.
 _CODEPAGE_MAP: dict[int, str] = {
     932: "cp932",
@@ -210,8 +212,8 @@ class ChunkSpan:
 
     @property
     def is_cue_or_adtl(self) -> bool:
-        return self.chunk_id == b"cue " or (
-            self.chunk_id.upper() == b"LIST" and self.list_type == b"adtl"
+        return self.chunk_id.lower() == b"cue " or (
+            self.list_type is not None and self.list_type.lower() == b"adtl"
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -250,6 +252,25 @@ class WavDocument:
     trailing_offset: int | None = None
     trailing_size: int = 0
     warnings: list[str] = field(default_factory=list)
+    other_markers: list[OtherMarkers] = field(default_factory=list)
+    # (cue ID, loop end) of point markers that also start a `smpl` loop.
+    looped_markers: list[tuple[int, int]] = field(default_factory=list)
+
+    def unread(self, verb: str, *, loops: bool = True) -> list[str]:
+        """Describe marker data that wavcues does not read, for example "not copied"."""
+        out = []
+        for other in self.other_markers:
+            what, single = other.describe()
+            out.append(f"{what} {'was' if single else 'were'} {verb}")
+        if loops and self.looped_markers:
+            cue_id, end = self.looped_markers[0]
+            more = len(self.looped_markers) - 1
+            out.append(
+                f"Marker {cue_id} starts a sampler loop (smpl) that ends at frame {end}"
+                f"{f', and {more} more do so' if more else ''}. "
+                f"REAPER stores regions this way. The end was {verb}"
+            )
+        return out
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -264,5 +285,8 @@ class WavDocument:
             "bext": self.bext.to_dict() if self.bext is not None else None,
             "markers": [m.to_dict(self.sample_rate) for m in self.markers],
             "chunks": [c.to_dict() for c in self.chunks],
-            "warnings": list(self.warnings),
+            "other_markers": [
+                {"chunk": o.chunk_id, "where": o.where, "count": o.count} for o in self.other_markers
+            ],
+            "warnings": self.warnings + self.unread("not read by wavcues"),
         }
