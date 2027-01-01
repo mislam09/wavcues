@@ -2,8 +2,11 @@
 
 import errno
 import os
+import signal
 import subprocess
 import sys
+import time
+from pathlib import Path
 
 import pytest
 
@@ -101,6 +104,26 @@ def test_failed_fallback_removes_only_its_own_file(tmp_path, monkeypatch, failur
     monkeypatch.setattr(publish, "_pump", copy)
     assert cli.main(commands(out)[0]) == code
     assert [p.read_bytes() for p in tmp_path.iterdir()] == ([OTHER] if replaced else [])
+
+
+@posix_only
+def test_signal_during_exclusive_creation_leaves_nothing(tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    original = Path.open
+
+    def open_and_interrupt(path, mode="r", *args, **kwargs):
+        stream = original(path, mode, *args, **kwargs)
+        if "x" in mode:
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(0)  # a signal that is not held is raised before this returns
+        return stream
+
+    monkeypatch.setattr(publish, "_native_rename", lambda src, dst: False)
+    monkeypatch.setattr(os, "link", unsupported)
+    monkeypatch.setattr(Path, "open", open_and_interrupt)
+    assert cli.main(commands(out)[0]) == 130
+    assert not list(tmp_path.iterdir())
+    assert not signal.pthread_sigmask(signal.SIG_BLOCK, []) & {signal.SIGINT, signal.SIGTERM}
 
 
 @posix_only

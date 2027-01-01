@@ -20,7 +20,10 @@ from __future__ import annotations
 
 import errno
 import os
+import signal
 import sys
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO
 
@@ -84,19 +87,45 @@ def _pump(reader: BinaryIO, writer: BinaryIO) -> None:
             block = block[writer.write(block):]
 
 
+@contextmanager
+def _signals_held() -> Iterator[Callable[[], None]]:
+    """Delay termination signals until the yielded function is called."""
+    if not hasattr(signal, "pthread_sigmask"):
+        yield lambda: None
+        return
+    held = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, held)
+
+    def release() -> None:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+    try:
+        yield release
+    finally:
+        release()
+
+
 def _copy_exclusive(src: Path, dst: Path) -> None:
     """Create dst only if the name is free, then fill it through that descriptor."""
     created: os.stat_result | None = None
     try:
-        # Unbuffered, so that closing the file has nothing left to write.
-        with src.open("rb") as reader, dst.open("xb", buffering=0) as writer:
+        # Unbuffered, so that closing the file has nothing left to write. A signal
+        # during creation must wait until this function can remove the new file.
+        with (
+            src.open("rb") as reader,
+            _signals_held() as release,
+            dst.open("xb", buffering=0) as writer,
+        ):
             try:
+                release()
                 _pump(reader, writer)
-            finally:
-                # Read late: on exFAT the inode number changes with the first byte.
                 created = os.fstat(writer.fileno())
+            except BaseException:
+                # Look now: on exFAT the inode number changes with the first byte.
+                _remove_own(dst, os.fstat(writer.fileno()))
+                raise
     except BaseException:
-        if created is not None:
+        if created is not None:  # closing failed
             _remove_own(dst, created)
         raise
 
