@@ -43,6 +43,7 @@ from .riff import (
     deduplicate_and_sort_markers,
     ensure_safe_output_path,
     parse_wav,
+    publish_temp,
     write_wav_streaming,
 )
 
@@ -114,9 +115,9 @@ def _format_list_text(doc: WavDocument) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _write_text_atomic(path: Path, content: str) -> None:
+def _write_text_atomic(path: Path, content: str, *, overwrite: bool) -> None:
     target_mode: int | None = None
-    if path.exists():
+    if overwrite and path.exists():
         try:
             target_mode = stat.S_IMODE(path.stat().st_mode)
         except OSError:
@@ -133,7 +134,7 @@ def _write_text_atomic(path: Path, content: str) -> None:
             fh.write(content)
             fh.flush()
         os.chmod(tmp_path, target_mode)
-        os.replace(tmp_path, path)
+        publish_temp(tmp_path, path, overwrite=overwrite)
     except BaseException:
         try:
             tmp_path.unlink(missing_ok=True)
@@ -258,7 +259,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
     if args.output:
         out_path = Path(args.output)
         ensure_safe_output_path(out_path, [inp], in_place=False, force=args.force)
-        _write_text_atomic(out_path, out_text)
+        _write_text_atomic(out_path, out_text, overwrite=args.force)
     else:
         sys.stdout.write(out_text)
     return EXIT_OK
@@ -314,6 +315,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
         out_path,
         orphan_subchunks=orphans,
         normalize_chunks=args.normalize_chunks,
+        overwrite=args.in_place or args.force,
     )
     _emit_warnings(doc.warnings, args.quiet)
     _emit_summary(out_path, len(final_markers), replaced, dropped, args.quiet)
@@ -401,6 +403,7 @@ def _cmd_copy(args: argparse.Namespace) -> int:
         out_path,
         orphan_subchunks=orphans,
         normalize_chunks=args.normalize_chunks,
+        overwrite=args.in_place or args.force,
     )
     _emit_warnings(src_doc.warnings + tgt_doc.warnings, args.quiet)
     _emit_summary(out_path, len(final_markers), replaced, dropped, args.quiet)
@@ -419,6 +422,7 @@ def _cmd_repair(args: argparse.Namespace) -> int:
         out_path,
         orphan_subchunks=doc.orphan_subchunks,
         normalize_chunks=args.normalize_chunks,
+        overwrite=args.in_place or args.force,
     )
     _emit_warnings(doc.warnings, args.quiet)
     _emit_summary(out_path, len(final_markers), 0, 0, args.quiet)

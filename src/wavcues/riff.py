@@ -966,6 +966,20 @@ def ensure_safe_output_path(
         )
 
 
+def publish_temp(tmp_path: Path, path: Path, *, overwrite: bool) -> None:
+    """Publish the completed inode without a check-then-replace race."""
+    if overwrite:
+        os.replace(tmp_path, path)
+        return
+    try:
+        # Same-directory hard links create an entry only when the name is free.
+        # A filesystem without hard links must fail closed.
+        os.link(tmp_path, path)
+    except FileExistsError as exc:
+        raise SafetyRefusalError(f"Output already exists: {path}") from exc
+    tmp_path.unlink()
+
+
 def write_wav_streaming(
     target_doc: WavDocument,
     markers: list[Marker],
@@ -973,6 +987,7 @@ def write_wav_streaming(
     *,
     orphan_subchunks: list[AdtlSubchunk] | None = None,
     normalize_chunks: bool = False,
+    overwrite: bool = False,
 ) -> None:
     """Atomically write a new WAV/RF64 file preserving target's data & unknown chunks.
 
@@ -1033,7 +1048,7 @@ def write_wav_streaming(
     )
 
     target_mode: int | None = None
-    if out_path.exists():
+    if overwrite and out_path.exists():
         try:
             target_mode = stat.S_IMODE(out_path.stat().st_mode)
         except OSError:
@@ -1112,7 +1127,7 @@ def write_wav_streaming(
             dst.flush()
 
         os.chmod(tmp_path, target_mode)
-        os.replace(tmp_path, out_path)
+        publish_temp(tmp_path, out_path, overwrite=overwrite)
     except BaseException:
         try:
             tmp_path.unlink(missing_ok=True)
