@@ -1,11 +1,15 @@
 """Bidirectional converters between WAV markers and text/EDL interchange formats.
 
-Format references cited inline per format:
-- Audacity label tracks: https://manual.audacityteam.org/man/importing_and_exporting_labels.html
-- REAPER Region/Marker Manager CSV: https://www.reaper.fm/userguide.php (Region/Marker Manager)
-- FFmpeg ffmetadata: https://ffmpeg.org/ffmpeg-formats.html#Metadata-1
-- DaVinci Resolve marker EDL (CMX 3600 comment tags |C:, |M:, |D:):
-  DaVinci Resolve Reference Manual (Timelines > Export/Import Timeline Markers EDL)
+Format basis per converter:
+- Audacity label tracks: based on Audacity Manual
+  (https://manual.audacityteam.org/man/importing_and_exporting_labels.html).
+- REAPER Region/Marker Manager CSV: based on REAPER's exported 6-column CSV
+  convention (`#,Name,Start,End,Length,Color`).
+- FFmpeg ffmetadata: based on FFmpeg format documentation
+  (https://ffmpeg.org/ffmpeg-formats.html#Metadata-1).
+- DaVinci Resolve marker EDL: based on published CMX 3600 marker EDL samples
+  (reel `001`, leading space before `|C:`, blank line between events, tags
+  `|C:`, `|M:`, `|D:`), e.g. shellshape/chapterize README.
 """
 
 from __future__ import annotations
@@ -18,45 +22,88 @@ from fractions import Fraction
 from .errors import MalformedFileError, UsageError
 from .model import LtxtEntry, Marker, WavDocument
 
+UINT32_MAX = 0xFFFFFFFF
+
+_NTSC_FPS_MAP: dict[str, Fraction] = {
+    "23.976": Fraction(24000, 1001),
+    "23.98": Fraction(24000, 1001),
+    "29.97": Fraction(30000, 1001),
+    "47.952": Fraction(48000, 1001),
+    "59.94": Fraction(60000, 1001),
+    "119.88": Fraction(120000, 1001),
+}
+
 
 def _clean_inline(text: str) -> str:
     return text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("\t", " ")
 
 
-def _seconds_to_frame(seconds: float | Fraction, sample_rate: int) -> int:
-    return int(round(Fraction(seconds) * sample_rate))
+def _split_ascii_lines(text: str) -> list[str]:
+    """Split only on CRLF, LF, or CR (preserving Unicode U+2028/U+2029 inside labels)."""
+    return text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
 
-def _parse_time_value(raw: str, sample_rate: int) -> int:
-    """Parse seconds (float), M:SS.mmm, H:MM:SS.mmm, or integer samples into frames."""
+def _validate_u32(value: int, field_name: str, context: str) -> int:
+    if value < 0:
+        raise MalformedFileError(f"{context}: negative {field_name} ({value})")
+    if value > UINT32_MAX:
+        raise MalformedFileError(
+            f"{context}: {field_name} ({value}) exceeds 32-bit RIFF limit ({UINT32_MAX})"
+        )
+    return value
+
+
+def _parse_time_value(
+    raw: str,
+    sample_rate: int,
+    *,
+    context: str,
+    csv_times: str | None = None,
+    require_unit_for_int: bool = False,
+) -> int:
+    """Parse seconds, M:SS.mmm, H:MM:SS.mmm, or explicit integer samples into frames."""
     val = raw.strip()
     if not val:
-        raise MalformedFileError("Empty timestamp value")
+        raise MalformedFileError(f"{context}: empty timestamp value")
+    if val.startswith("-"):
+        raise MalformedFileError(f"{context}: negative timestamp ({raw!r})")
     if ":" in val:
         parts = val.split(":")
         if len(parts) == 2:
             minutes = int(parts[0])
             seconds = Fraction(parts[1])
-            return int(round((minutes * 60 + seconds) * sample_rate))
-        if len(parts) == 3:
+            if minutes < 0 or seconds < 0:
+                raise MalformedFileError(f"{context}: negative timestamp ({raw!r})")
+            frame = int(round((minutes * 60 + seconds) * sample_rate))
+        elif len(parts) == 3:
             hours = int(parts[0])
             minutes = int(parts[1])
             seconds = Fraction(parts[2])
-            return int(round((hours * 3600 + minutes * 60 + seconds) * sample_rate))
-        raise MalformedFileError(f"Unrecognized time format: {raw!r}")
-    if "." in val or "e" in val.lower():
-        return int(round(Fraction(val) * sample_rate))
-    # Integer value without decimal point or colon: treat as seconds in time-based
-    # formats like Audacity/REAPER unless caller passes decimal seconds.
-    return int(round(Fraction(val) * sample_rate))
+            if hours < 0 or minutes < 0 or seconds < 0:
+                raise MalformedFileError(f"{context}: negative timestamp ({raw!r})")
+            frame = int(round((hours * 3600 + minutes * 60 + seconds) * sample_rate))
+        else:
+            raise MalformedFileError(f"{context}: unrecognized time format {raw!r}")
+        return _validate_u32(frame, "frame", context)
+
+    if require_unit_for_int and re.fullmatch(r"\d+", val):
+        if csv_times == "samples":
+            return _validate_u32(int(val), "frame", context)
+        if csv_times == "seconds":
+            return _validate_u32(int(round(Fraction(val) * sample_rate)), "frame", context)
+        raise MalformedFileError(
+            f"{context}: bare integer timestamp {raw!r} in REAPER CSV is ambiguous; "
+            f"pass --csv-times seconds or --csv-times samples"
+        )
+
+    frame = int(round(Fraction(val) * sample_rate))
+    return _validate_u32(frame, "frame", context)
 
 
 # ---------------------------------------------------------------------------
 # Audacity label track format
-# Spec: https://manual.audacityteam.org/man/importing_and_exporting_labels.html
+# Based on: https://manual.audacityteam.org/man/importing_and_exporting_labels.html
 # Columns: <start_seconds>\t<end_seconds>\t<label_text>
-# Point labels have start == end; region labels have end > start.
-# Extended spectral format may add a second line with "<low_hz>\t<high_hz>".
 # ---------------------------------------------------------------------------
 
 
@@ -73,30 +120,25 @@ def export_audacity(doc: WavDocument) -> str:
 def import_audacity(text: str, sample_rate: int) -> list[Marker]:
     markers: list[Marker] = []
     next_id = 1
-    lines = text.splitlines()
-    i = 0
-    while i < len(lines):
-        raw_line = lines[i]
-        i += 1
+    lines = _split_ascii_lines(text.lstrip("\ufeff"))
+    for i, raw_line in enumerate(lines, start=1):
         if not raw_line.strip():
             continue
-        cols = raw_line.split("\t")
+        cols = raw_line.split("\t", 2)
         if len(cols) < 2:
             raise MalformedFileError(f"Invalid Audacity label line {i}: {raw_line!r}")
-        # Skip optional spectral frequency line (backslash-prefixed or 2 numeric values after a label).
         if cols[0].strip() == "\\":
             continue
+        ctx = f"Audacity line {i}"
         try:
-            start_frame = _parse_time_value(cols[0], sample_rate)
-            end_frame = _parse_time_value(cols[1], sample_rate)
+            start_frame = _parse_time_value(cols[0], sample_rate, context=ctx)
+            end_frame = _parse_time_value(cols[1], sample_rate, context=ctx)
         except (ValueError, ZeroDivisionError) as exc:
-            raise MalformedFileError(f"Invalid timestamp on Audacity line {i}: {exc}") from exc
-        if start_frame < 0 or end_frame < start_frame:
-            raise MalformedFileError(
-                f"Invalid Audacity label range on line {i}: {cols[0]!r}..{cols[1]!r}"
-            )
+            raise MalformedFileError(f"{ctx}: invalid timestamp: {exc}") from exc
+        if end_frame < start_frame:
+            raise MalformedFileError(f"{ctx}: end precedes start ({cols[0]!r}..{cols[1]!r})")
         label = cols[2] if len(cols) >= 3 else ""
-        length = end_frame - start_frame
+        length = _validate_u32(end_frame - start_frame, "length", ctx)
         ltxt = LtxtEntry(length=length, purpose="rgn ") if length > 0 else None
         markers.append(
             Marker(
@@ -115,8 +157,7 @@ def import_audacity(text: str, sample_rate: int) -> list[Marker]:
 
 # ---------------------------------------------------------------------------
 # REAPER Region/Marker Manager CSV format
-# Columns: #,Name,Start,End,Length,Color
-# Markers use prefix "M<n>" with empty End and Length; regions use "R<n>".
+# Based on REAPER's exported CSV columns: #,Name,Start,End,Length,Color
 # ---------------------------------------------------------------------------
 
 
@@ -136,54 +177,79 @@ def export_reaper_csv(doc: WavDocument) -> str:
     return buf.getvalue()
 
 
-def import_reaper_csv(text: str, sample_rate: int) -> list[Marker]:
-    buf = io.StringIO(text.lstrip("\ufeff"))
-    reader = csv.DictReader(buf)
-    if not reader.fieldnames or "#" not in reader.fieldnames or "Start" not in reader.fieldnames:
-        raise MalformedFileError(
-            "Invalid REAPER CSV: expected header with columns #,Name,Start,End,Length,Color"
-        )
-    markers: list[Marker] = []
-    fallback_id = 1
-    for row_num, row in enumerate(reader, start=2):
-        tag = (row.get("#") or "").strip()
-        if not tag:
-            continue
-        is_region_tag = tag[0].upper() == "R"
-        num_match = re.search(r"\d+", tag)
-        cue_id = int(num_match.group(0)) if num_match else fallback_id
-        fallback_id = max(fallback_id + 1, cue_id + 1)
-
-        name = row.get("Name")
-        start_raw = (row.get("Start") or "").strip()
-        end_raw = (row.get("End") or "").strip()
-        len_raw = (row.get("Length") or "").strip()
-        try:
-            start_frame = _parse_time_value(start_raw, sample_rate)
-            length = 0
-            if end_raw:
-                end_frame = _parse_time_value(end_raw, sample_rate)
-                if end_frame < start_frame:
-                    raise MalformedFileError(f"REAPER CSV row {row_num}: End precedes Start")
-                length = end_frame - start_frame
-            elif len_raw:
-                length = _parse_time_value(len_raw, sample_rate)
-        except (ValueError, ZeroDivisionError) as exc:
-            raise MalformedFileError(f"Invalid timestamp on REAPER CSV row {row_num}: {exc}") from exc
-
-        ltxt = LtxtEntry(length=length, purpose="rgn ") if (is_region_tag or length > 0) else None
-        markers.append(
-            Marker(
-                id=cue_id,
-                frame=start_frame,
-                fcc_chunk="data",
-                sample_offset=start_frame,
-                labl=name if name not in (None, "") else None,
-                note=None,
-                ltxt=ltxt,
+def import_reaper_csv(
+    text: str, sample_rate: int, *, csv_times: str | None = None
+) -> list[Marker]:
+    buf = io.StringIO(text.lstrip("\ufeff"), newline="")
+    try:
+        reader = csv.DictReader(buf)
+        if not reader.fieldnames or "#" not in reader.fieldnames or "Start" not in reader.fieldnames:
+            raise MalformedFileError(
+                "Invalid REAPER CSV: expected header with columns #,Name,Start,End,Length,Color"
             )
-        )
-    return markers
+        markers: list[Marker] = []
+        fallback_id = 1
+        for row_num, row in enumerate(reader, start=2):
+            ctx = f"REAPER CSV row {row_num}"
+            tag = (row.get("#") or "").strip()
+            if not tag:
+                continue
+            is_region_tag = tag[0].upper() == "R"
+            num_match = re.search(r"\d+", tag)
+            cue_id = int(num_match.group(0)) if num_match else fallback_id
+            fallback_id = max(fallback_id + 1, cue_id + 1)
+
+            name = row.get("Name")
+            start_raw = (row.get("Start") or "").strip()
+            end_raw = (row.get("End") or "").strip()
+            len_raw = (row.get("Length") or "").strip()
+            try:
+                start_frame = _parse_time_value(
+                    start_raw,
+                    sample_rate,
+                    context=ctx,
+                    csv_times=csv_times,
+                    require_unit_for_int=True,
+                )
+                length = 0
+                if end_raw:
+                    end_frame = _parse_time_value(
+                        end_raw,
+                        sample_rate,
+                        context=ctx,
+                        csv_times=csv_times,
+                        require_unit_for_int=True,
+                    )
+                    if end_frame < start_frame:
+                        raise MalformedFileError(f"{ctx}: End precedes Start")
+                    length = _validate_u32(end_frame - start_frame, "length", ctx)
+                elif len_raw:
+                    length = _parse_time_value(
+                        len_raw,
+                        sample_rate,
+                        context=ctx,
+                        csv_times=csv_times,
+                        require_unit_for_int=True,
+                    )
+                _validate_u32(start_frame + length, "end frame", ctx)
+            except (ValueError, ZeroDivisionError) as exc:
+                raise MalformedFileError(f"{ctx}: invalid timestamp: {exc}") from exc
+
+            ltxt = LtxtEntry(length=length, purpose="rgn ") if (is_region_tag or length > 0) else None
+            markers.append(
+                Marker(
+                    id=cue_id,
+                    frame=start_frame,
+                    fcc_chunk="data",
+                    sample_offset=start_frame,
+                    labl=name if name not in (None, "") else None,
+                    note=None,
+                    ltxt=ltxt,
+                )
+            )
+        return markers
+    except csv.Error as exc:
+        raise MalformedFileError(f"Malformed REAPER CSV: {exc}") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -203,6 +269,10 @@ RICH_CSV_FIELDS = [
     "language",
     "dialect",
     "codepage",
+    "fcc_chunk",
+    "chunk_start",
+    "block_start",
+    "sample_offset",
 ]
 
 
@@ -225,74 +295,101 @@ def export_csv(doc: WavDocument) -> str:
                 "language": ltxt.language if ltxt is not None else "",
                 "dialect": ltxt.dialect if ltxt is not None else "",
                 "codepage": ltxt.codepage if ltxt is not None else "",
+                "fcc_chunk": m.fcc_chunk,
+                "chunk_start": m.chunk_start,
+                "block_start": m.block_start,
+                "sample_offset": m.effective_sample_offset(),
             }
         )
     return buf.getvalue()
 
 
 def import_csv(text: str) -> list[Marker]:
-    buf = io.StringIO(text.lstrip("\ufeff"))
-    reader = csv.DictReader(buf)
-    if not reader.fieldnames or "frame" not in reader.fieldnames:
-        raise MalformedFileError("Invalid CSV: expected header containing at least `frame`")
-    markers: list[Marker] = []
-    for row_num, row in enumerate(reader, start=2):
-        raw_frame = (row.get("frame") or "").strip()
-        if not raw_frame:
-            continue
-        try:
-            frame = int(raw_frame)
-            cue_id = int(row["id"]) if (row.get("id") or "").strip() else row_num - 1
-        except ValueError as exc:
-            raise MalformedFileError(f"Invalid integer on CSV row {row_num}: {exc}") from exc
-        if frame < 0:
-            raise MalformedFileError(f"Negative frame on CSV row {row_num}: {frame}")
-
-        raw_len = (row.get("length") or "").strip()
-        purpose = row.get("purpose") or ""
-        ltxt_text = row.get("ltxt_text") or ""
-        has_ltxt = bool(raw_len or purpose or ltxt_text)
-        ltxt = None
-        if has_ltxt:
+    buf = io.StringIO(text.lstrip("\ufeff"), newline="")
+    try:
+        reader = csv.DictReader(buf)
+        if not reader.fieldnames or "frame" not in reader.fieldnames:
+            raise MalformedFileError("Invalid CSV: expected header containing at least `frame`")
+        markers: list[Marker] = []
+        for row_num, row in enumerate(reader, start=2):
+            ctx = f"CSV row {row_num}"
+            raw_frame = (row.get("frame") or "").strip()
+            if not raw_frame:
+                continue
             try:
-                length = int(raw_len) if raw_len else 0
-                country = int(row["country"]) if (row.get("country") or "").strip() else 0
-                language = int(row["language"]) if (row.get("language") or "").strip() else 0
-                dialect = int(row["dialect"]) if (row.get("dialect") or "").strip() else 0
-                codepage = int(row["codepage"]) if (row.get("codepage") or "").strip() else 0
+                frame = _validate_u32(int(raw_frame), "frame", ctx)
+                cue_id = (
+                    _validate_u32(int(row["id"]), "id", ctx)
+                    if (row.get("id") or "").strip()
+                    else row_num - 1
+                )
+                fcc_chunk = (row.get("fcc_chunk") or "data") or "data"
+                chunk_start = (
+                    _validate_u32(int(row["chunk_start"]), "chunk_start", ctx)
+                    if (row.get("chunk_start") or "").strip()
+                    else 0
+                )
+                block_start = (
+                    _validate_u32(int(row["block_start"]), "block_start", ctx)
+                    if (row.get("block_start") or "").strip()
+                    else 0
+                )
+                sample_offset = (
+                    _validate_u32(int(row["sample_offset"]), "sample_offset", ctx)
+                    if (row.get("sample_offset") or "").strip()
+                    else frame
+                )
             except ValueError as exc:
-                raise MalformedFileError(f"Invalid ltxt field on CSV row {row_num}: {exc}") from exc
-            ltxt = LtxtEntry(
-                length=length,
-                purpose=purpose or "rgn ",
-                country=country,
-                language=language,
-                dialect=dialect,
-                codepage=codepage,
-                text=ltxt_text,
-            )
+                raise MalformedFileError(f"{ctx}: invalid integer: {exc}") from exc
 
-        labl = row.get("labl")
-        note = row.get("note")
-        markers.append(
-            Marker(
-                id=cue_id,
-                frame=frame,
-                fcc_chunk="data",
-                sample_offset=frame,
-                labl=labl if labl not in (None, "") else None,
-                note=note if note not in (None, "") else None,
-                ltxt=ltxt,
+            raw_len = (row.get("length") or "").strip()
+            purpose = row.get("purpose") or ""
+            ltxt_text = row.get("ltxt_text") or ""
+            has_ltxt = bool(raw_len or purpose or ltxt_text)
+            ltxt = None
+            if has_ltxt:
+                try:
+                    length = _validate_u32(int(raw_len), "length", ctx) if raw_len else 0
+                    _validate_u32(frame + length, "end frame", ctx)
+                    country = int(row["country"]) if (row.get("country") or "").strip() else 0
+                    language = int(row["language"]) if (row.get("language") or "").strip() else 0
+                    dialect = int(row["dialect"]) if (row.get("dialect") or "").strip() else 0
+                    codepage = int(row["codepage"]) if (row.get("codepage") or "").strip() else 0
+                except ValueError as exc:
+                    raise MalformedFileError(f"{ctx}: invalid ltxt field: {exc}") from exc
+                ltxt = LtxtEntry(
+                    length=length,
+                    purpose=purpose or "rgn ",
+                    country=country,
+                    language=language,
+                    dialect=dialect,
+                    codepage=codepage,
+                    text=ltxt_text,
+                )
+
+            labl = row.get("labl")
+            note = row.get("note")
+            markers.append(
+                Marker(
+                    id=cue_id,
+                    frame=frame,
+                    fcc_chunk=fcc_chunk,
+                    chunk_start=chunk_start,
+                    block_start=block_start,
+                    sample_offset=sample_offset,
+                    labl=labl if labl not in (None, "") else None,
+                    note=note if note not in (None, "") else None,
+                    ltxt=ltxt,
+                )
             )
-        )
-    return markers
+        return markers
+    except csv.Error as exc:
+        raise MalformedFileError(f"Malformed CSV: {exc}") from exc
 
 
 # ---------------------------------------------------------------------------
 # FFmpeg ffmetadata format
-# Spec: https://ffmpeg.org/ffmpeg-formats.html#Metadata-1
-# Escapes '=', ';', '#', '\', and '\n' with a leading backslash.
-# Uses TIMEBASE=1/<sample_rate> for exact sample-accurate round-trips.
+# Based on: https://ffmpeg.org/ffmpeg-formats.html#Metadata-1
 # ---------------------------------------------------------------------------
 
 
@@ -353,7 +450,13 @@ def _split_ffmeta_kv(line: str) -> tuple[str, str] | None:
 
 
 def import_ffmetadata(text: str, sample_rate: int) -> list[Marker]:
-    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    lines = _split_ascii_lines(text.lstrip("\ufeff"))
+    first_non_empty = next((ln for ln in lines if ln.strip()), "")
+    if first_non_empty != ";FFMETADATA1":
+        raise MalformedFileError(
+            "Invalid ffmetadata file: missing `;FFMETADATA1` header"
+        )
+
     chapters: list[dict[str, str]] = []
     current: dict[str, str] | None = None
     i = 0
@@ -372,7 +475,6 @@ def import_ffmetadata(text: str, sample_rate: int) -> list[Marker]:
             continue
         if current is None:
             continue
-        # Join backslash-escaped line continuations.
         acc = raw
         while _ends_with_unescaped_backslash(acc) and i < len(lines):
             acc = acc + "\n" + lines[i]
@@ -383,6 +485,7 @@ def import_ffmetadata(text: str, sample_rate: int) -> list[Marker]:
 
     markers: list[Marker] = []
     for idx, ch in enumerate(chapters, start=1):
+        ctx = f"ffmetadata CHAPTER {idx}"
         tb_raw = ch.get("TIMEBASE", "1/1000000000")
         try:
             if "/" in tb_raw:
@@ -393,12 +496,16 @@ def import_ffmetadata(text: str, sample_rate: int) -> list[Marker]:
             start_val = int(ch["START"])
             end_val = int(ch["END"])
         except (KeyError, ValueError, ZeroDivisionError) as exc:
-            raise MalformedFileError(f"Invalid ffmetadata CHAPTER {idx}: {exc}") from exc
+            raise MalformedFileError(f"{ctx}: invalid value: {exc}") from exc
+        if timebase <= 0:
+            raise MalformedFileError(f"{ctx}: TIMEBASE must be positive")
+        if start_val < 0 or end_val < 0:
+            raise MalformedFileError(f"{ctx}: negative START/END ({start_val}, {end_val})")
         if end_val < start_val:
-            raise MalformedFileError(f"ffmetadata CHAPTER {idx}: END precedes START")
-        start_frame = int(round(start_val * timebase * sample_rate))
-        end_frame = int(round(end_val * timebase * sample_rate))
-        length = end_frame - start_frame
+            raise MalformedFileError(f"{ctx}: END precedes START")
+        start_frame = _validate_u32(int(round(start_val * timebase * sample_rate)), "START", ctx)
+        end_frame = _validate_u32(int(round(end_val * timebase * sample_rate)), "END", ctx)
+        length = _validate_u32(end_frame - start_frame, "length", ctx)
         ltxt_text = ch.get("ltxt_text", "")
         ltxt = (
             LtxtEntry(length=length, purpose="rgn ", text=ltxt_text)
@@ -431,14 +538,17 @@ def _ends_with_unescaped_backslash(s: str) -> bool:
 
 # ---------------------------------------------------------------------------
 # DaVinci Resolve marker EDL export (CMX 3600 with |C:, |M:, |D: tags)
-# Event line: NNN  AX       V     C        HH:MM:SS:FF HH:MM:SS:FF HH:MM:SS:FF HH:MM:SS:FF
-# Comment line: |C:ResolveColorBlue |M:<name> |D:<duration_frames>
+# Structure follows published Resolve marker EDL samples (e.g. shellshape/chapterize):
+# reel `001`, leading space before `|C:`, blank line between events.
+# Common NTSC decimal shorthands (23.976/23.98, 29.97, 59.94) map to /1001.
 # Frame rounding: round-half-to-even via exact Fraction(abs_sample, sr) * fps.
 # ---------------------------------------------------------------------------
 
 
 def parse_fps(raw: str) -> Fraction:
     s = raw.strip()
+    if s in _NTSC_FPS_MAP:
+        return _NTSC_FPS_MAP[s]
     try:
         if "/" in s:
             num, den = s.split("/", 1)
@@ -462,7 +572,9 @@ def _frames_to_tc(total_frames: int, fps: Fraction, drop_frame: bool) -> str:
         elif nominal == 60:
             drop = 4
         else:
-            raise UsageError(f"--drop-frame is only supported for 29.97/30 or 59.94/60 fps, got {fps}")
+            raise UsageError(
+                f"--drop-frame is only supported for 29.97/30 or 59.94/60 fps, got {fps}"
+            )
         frames_per_10min = nominal * 600 - drop * 9
         frames_per_min = nominal * 60 - drop
         d, m = divmod(total_frames, frames_per_10min)
@@ -497,13 +609,19 @@ def export_edl(doc: WavDocument, fps: Fraction, drop_frame: bool = False) -> str
         tc_in_frame = int(round(Fraction(abs_start, doc.sample_rate) * fps))
         if m.is_region:
             dur_frames = max(1, int(round(Fraction(m.length, doc.sample_rate) * fps)))
+            tc_out_frame = tc_in_frame + dur_frames
         else:
             dur_frames = 1
-        tc_out_frame = tc_in_frame + dur_frames
+            tc_out_frame = tc_in_frame + 1
         tc_in = _frames_to_tc(tc_in_frame, fps, drop_frame)
         tc_out = _frames_to_tc(tc_out_frame, fps, drop_frame)
-        raw_name = m.labl if m.labl is not None else (m.note if m.note is not None else f"Marker {m.id}")
+        raw_name = (
+            m.labl
+            if m.labl is not None
+            else (m.note if m.note is not None else f"Marker {m.id}")
+        )
         name = _clean_inline(raw_name).replace("|", "/")
-        lines.append(f"{idx:03d}  AX       V     C        {tc_in} {tc_out} {tc_in} {tc_out}")
-        lines.append(f"|C:ResolveColorBlue |M:{name} |D:{dur_frames}")
-    return "\n".join(lines) + "\n"
+        lines.append(f"{idx:03d}  001      V     C        {tc_in} {tc_out} {tc_in} {tc_out}")
+        lines.append(f" |C:ResolveColorBlue |M:{name} |D:{dur_frames}")
+        lines.append("")
+    return "\n".join(lines).rstrip("\n") + "\n"

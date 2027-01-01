@@ -476,9 +476,10 @@ def test_repair_malformed_fixture(tmp_path: Path) -> None:
         assert len(d) == 3
         assert sorted(v["frame"] for v in d.values()) == [24000, 60000, 72000]
 
-    # Verify wavefile@11.0.0 reads cleanly if installed in /tmp/wavcues-tools/node.
-    wavefile_mod = Path("/tmp/wavcues-tools/node/node_modules/wavefile")
-    if wavefile_mod.exists() and shutil.which("node"):
+    # Verify wavefile@11.0.0 reads cleanly when WAVCUES_WAVEFILE_DIR is set (or fallback documented in CONTRIBUTING.md).
+    wf_env = os.environ.get("WAVCUES_WAVEFILE_DIR")
+    wavefile_mod = Path(wf_env) if wf_env else None
+    if wavefile_mod is not None and wavefile_mod.exists() and shutil.which("node"):
         script = (
             f"const fs = require('fs');"
             f"const {{ WaveFile }} = require({json.dumps(str(wavefile_mod))});"
@@ -745,7 +746,7 @@ def test_windows_crlf_and_ffmeta_escaping_and_empty_import(tmp_path: Path) -> No
     empty_txt = tmp_path / "empty.txt"
     empty_txt.write_text("", encoding="utf-8")
     cleared = tmp_path / "cleared.wav"
-    run_cli("import", str(MARKED), "--from", "audacity", str(empty_txt), "-o", str(cleared), check=True)
+    run_cli("import", str(MARKED), "--from", "audacity", str(empty_txt), "--allow-empty", "-o", str(cleared), check=True)
     assert walk_riff(cleared).data_sha256() == walk_riff(MARKED).data_sha256()
     assert walk_riff(cleared).preserved_chunks() == walk_riff(MARKED).preserved_chunks()
     assert json.loads(run_cli("list", str(cleared), "--json", check=True).stdout)["markers"] == []
@@ -766,13 +767,17 @@ def test_repair_transcodes_cp1252_to_utf8(tmp_path: Path) -> None:
     src.write_bytes(struct.pack("<4sI", b"RIFF", len(body)) + body)
 
     run_cli("repair", str(src), "-o", str(out), check=True)
-    info = json.loads(run_cli("list", str(out), "--json", check=True).stdout)
+    # Default repair preserves raw cp1252 bytes untouched (no U+FFFD, no silent transcoding).
+    assert b"Caf\xe9\x00" in out.read_bytes()
+    info = json.loads(run_cli("list", str(out), "--label-encoding", "cp1252", "--json", check=True).stdout)
     assert info["markers"][0]["labl"] == "Café"
     assert info["warnings"] == []
 
 
 def test_permission_denied_output_fails_cleanly(tmp_path: Path) -> None:
-    if os.geteuid() == 0:
+    if sys.platform == "win32":
+        pytest.skip("chmod read-only dir test is POSIX-only")
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
         pytest.skip("root bypasses chmod read-only check")
     ro_dir = tmp_path / "ro"
     ro_dir.mkdir()

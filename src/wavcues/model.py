@@ -1,14 +1,107 @@
 """Structured data model for WAV markers, regions, BEXT metadata, and chunks.
 
 Strictly keeps `cue `, `labl`, `note`, and `ltxt` fields separate so fields
-never overwrite or merge into one another.
+never overwrite or merge into one another. Original raw bytes for text
+subchunks are preserved whenever the text is not edited.
 """
 
 from __future__ import annotations
 
+import codecs
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+# Common RIFF/Windows codepage IDs used in `ltxt.wCodePage`.
+_CODEPAGE_MAP: dict[int, str] = {
+    932: "cp932",
+    936: "gbk",
+    949: "cp949",
+    950: "big5",
+    1250: "cp1250",
+    1251: "cp1251",
+    1252: "cp1252",
+    1253: "cp1253",
+    1254: "cp1254",
+    1255: "cp1255",
+    1256: "cp1256",
+    1257: "cp1257",
+    1258: "cp1258",
+    10000: "mac_roman",
+    20127: "ascii",
+    28591: "latin_1",
+    28592: "iso8859_2",
+    28605: "iso8859_15",
+    65001: "utf-8",
+}
+
+
+def resolve_codepage_codec(codepage: int) -> str | None:
+    """Return a Python codec name for a numeric Windows/RIFF codepage, or None."""
+    if codepage <= 0:
+        return None
+    name = _CODEPAGE_MAP.get(codepage, f"cp{codepage}")
+    try:
+        codecs.lookup(name)
+        return name
+    except LookupError:
+        return None
+
+
+def decode_display_bytes(
+    raw: bytes,
+    label: str,
+    *,
+    codepage: int = 0,
+    label_encoding: str | None = None,
+    warnings: list[str] | None = None,
+) -> str:
+    """Decode raw subchunk text bytes strictly without ever producing U+FFFD.
+
+    Order:
+    1. If `codepage > 0` (from `ltxt.wCodePage`) resolves to a known codec, try it strictly.
+    2. Otherwise try UTF-8 strictly.
+    3. If decoding fails and `label_encoding` was explicitly given, try it strictly.
+    4. Otherwise return ASCII with backslash-escaped bytes and append a warning.
+    """
+    if not raw:
+        return ""
+
+    if codepage > 0:
+        cp_codec = resolve_codepage_codec(codepage)
+        if cp_codec is not None:
+            try:
+                return raw.decode(cp_codec, errors="strict")
+            except UnicodeDecodeError:
+                pass
+
+    if label_encoding is not None:
+        try:
+            return raw.decode(label_encoding, errors="strict")
+        except UnicodeDecodeError:
+            if warnings is not None:
+                warnings.append(
+                    f"{label} could not be decoded with --label-encoding {label_encoding}; displaying escaped bytes"
+                )
+            return raw.decode("ascii", errors="backslashreplace")
+
+    try:
+        return raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        if warnings is not None:
+            warnings.append(
+                f"{label} contains non-UTF-8 bytes; displaying escaped bytes (pass --label-encoding to decode)"
+            )
+        return raw.decode("ascii", errors="backslashreplace")
+
+
+@dataclass(frozen=True)
+class AdtlSubchunk:
+    """Preserved raw subchunk inside LIST/adtl (extra labl/ltxt, file, unknown, orphan)."""
+
+    chunk_id: bytes
+    cue_id: int | None
+    payload: bytes
 
 
 @dataclass
@@ -22,6 +115,7 @@ class LtxtEntry:
     dialect: int = 0
     codepage: int = 0
     text: str = ""
+    text_raw: bytes | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -48,6 +142,9 @@ class Marker:
     labl: str | None = None
     note: str | None = None
     ltxt: LtxtEntry | None = None
+    labl_raw: bytes | None = None
+    note_raw: bytes | None = None
+    extra_subchunks: list[AdtlSubchunk] = field(default_factory=list)
 
     def effective_sample_offset(self) -> int:
         return self.frame if self.sample_offset is None else self.sample_offset
@@ -146,8 +243,12 @@ class WavDocument:
     bext: BextInfo | None
     chunks: list[ChunkSpan] = field(default_factory=list)
     markers: list[Marker] = field(default_factory=list)
+    orphan_subchunks: list[AdtlSubchunk] = field(default_factory=list)
     ds64_sample_count: int | None = None
     ds64_table: list[tuple[bytes, int]] = field(default_factory=list)
+    have_plst: bool = False
+    trailing_offset: int | None = None
+    trailing_size: int = 0
     warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
